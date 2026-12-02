@@ -1,18 +1,4 @@
-"""
-Lichess's game divider (ported from scalachess `Divider.scala`, MIT): where a
-game's middlegame and endgame start. Used for every "phase" in the app: the
-Review's bands, phase accuracy and clock split, move types, the Endgame skill
-and Insights by phase.
-
-  - the middlegame starts at the first position with 10 or fewer queens, rooks,
-    bishops and knights on the board, or a thinned back rank (fewer than 4 of a
-    side's pieces on its home rank), or pieces of both sides mixed together
-    ("mixedness" over 2x2 squares above 150)
-  - the endgame starts at the first position with 6 or fewer of those pieces
-  - a middlegame that would start at or after the endgame is dropped
-
-Pure: python-chess only, no store, so chess_analysis can import it.
-"""
+"""Ported from Lichess's scalachess `Divider.scala`, MIT licence."""
 
 from __future__ import annotations
 
@@ -55,7 +41,6 @@ def _backrank_sparse(b: chess.Board) -> bool:
 
 
 def divide(fens: list[str]) -> tuple[Optional[int], Optional[int]]:
-    """(index where the middlegame starts, index where the endgame starts) in a list of positions; None = never."""
     boards = [chess.Board(f) for f in fens]
     mid = next((i for i, b in enumerate(boards)
                 if _majors_minors(b) <= 10 or _backrank_sparse(b) or _mixedness(b) > 150), None)
@@ -74,6 +59,5 @@ def phase_at(i: int, mid: Optional[int], end: Optional[int]) -> str:
 
 
 def game_phases(fens: list[str]) -> list[str]:
-    """The phase of each position in a game, in order."""
     mid, end = divide(fens)
     return [phase_at(i, mid, end) for i in range(len(fens))]

@@ -1,26 +1,3 @@
-"""
-Play a game against Maia (V10).
-
-  - you pick a Maia rating (the weights installed: 1100-1900), your colour and a
-    clock: none (the default) or base+increment
-  - Maia picks among its likely moves (5%+ probability, weighted by it), as in
-    the convert drills, so no two games are the same
-  - no takebacks; the game ends on mate, stalemate, threefold repetition, the
-    50-move rule, insufficient material, your resignation or your flag
-  - with a clock, Maia "thinks" for a human-like share of its time (it answers at
-    once; the time is booked so the PGN's clocks look like a real game's)
-  - the game in progress is saved (meta "play_saved") at the start, after every move
-    and on Pause, so it survives leaving Play, an idle hour and quitting the app;
-    Pause stops both clocks (the page measures your time and sends it, so a pause is
-    simply time that isn't counted). One saved game at a time: starting another
-    drops it. Time between your last move or pause and quitting isn't counted.
-  - the finished game goes into the Library as source "maia", not analysed:
-    you analyse it when you choose. Games against Maia stay out of Insights unless
-    Settings counts them (store.maia_counted)
-
-Needs lc0 and Maia weights; Stockfish isn't used while playing.
-"""
-
 from __future__ import annotations
 
 import datetime as _dt
@@ -44,7 +21,7 @@ _LOCK = threading.Lock()
 def _engines():
     import engines
     s = store.get_settings()
-    return engines._which("lc0", s.get("lc0_path", "")), engines.maia_weights(s)
+    return engines.find("lc0", s.get("lc0_path", "")), engines.maia_weights(s)
 
 
 def options() -> dict:
@@ -90,7 +67,6 @@ def _drop_saved(gid: Optional[str] = None) -> None:
 
 
 def parse_clock(spec: str) -> Optional[tuple[int, int]]:
-    """'10+5' -> (600, 5) seconds; 'none' or nonsense -> None."""
     try:
         base, inc = spec.split("+")
         b, i = int(float(base) * 60), int(inc)
@@ -111,14 +87,13 @@ class Game:
         self.board = chess.Board()
         self.clock = clock
         self.left = {chess.WHITE: float(clock[0]), chess.BLACK: float(clock[0])} if clock else None
-        self.clocks: list[Optional[float]] = []      # the mover's clock after each move, for [%clk]
+        self.clocks: list[Optional[float]] = []
         self.started = _dt.datetime.now(_dt.timezone.utc)
         self.last = time.time()
         self.result: Optional[dict] = None
-        self.pending = 0.0          # seconds you'd used on this move before a pause
+        self.pending = 0.0
         self.paused = False
 
-    # --- saved between sessions ------------------------------------------------
     def snapshot(self, gid: str) -> dict:
         return {"id": gid, "band": self.band, "color": "White" if self.me == chess.WHITE else "Black",
                 "clock": list(self.clock) if self.clock else None,
@@ -138,7 +113,6 @@ class Game:
         gm.pending, gm.paused = float(snap.get("pending") or 0), bool(snap.get("paused"))
         return gm
 
-    # --- moves -----------------------------------------------------------
     def _book(self, side: bool, spent: float) -> None:
         if self.left is None:
             self.clocks.append(None)
@@ -149,7 +123,6 @@ class Game:
         self.clocks.append(round(max(0.0, self.left[side]), 1))
 
     def _maia_time(self) -> float:
-        """A human-like think: a share of what's left, quicker in the opening."""
         left = self.left[not self.me]
         n = self.board.fullmove_number
         share = left / (40 if n > 10 else 80)
@@ -177,7 +150,6 @@ class Game:
         return {"uci": mv.uci(), "san": san}
 
     def ended(self) -> Optional[tuple[str, str]]:
-        """(result, termination) when the game is over."""
         b = self.board
         if b.is_checkmate():
             return ("0-1" if b.turn == chess.WHITE else "1-0"), "checkmate"
@@ -196,7 +168,6 @@ class Game:
                 "clocks": None if self.left is None else {"White": round(self.left[chess.WHITE], 1), "Black": round(self.left[chess.BLACK], 1)},
                 "moves": [m.uci() for m in self.board.move_stack]}
 
-    # --- the end -----------------------------------------------------------
     def finish(self, result: str, termination: str) -> dict:
         if self.result:
             return self.result
@@ -211,7 +182,7 @@ class Game:
         h["UTCDate"], h["UTCTime"] = self.started.strftime("%Y.%m.%d"), self.started.strftime("%H:%M:%S")
         h["White"], h["Black"] = (name, maia) if self.me == chess.WHITE else (maia, name)
         from chess_analysis import time_control_category
-        me = str(store.my_rating(time_control_category(f"{self.clock[0]}+{self.clock[1]}") if self.clock else None, s))   # your rating at this speed
+        me = str(store.my_rating(time_control_category(f"{self.clock[0]}+{self.clock[1]}") if self.clock else None, s))
         h["WhiteElo"], h["BlackElo"] = (me, str(self.band)) if self.me == chess.WHITE else (str(self.band), me)
         h["TimeControl"] = f"{self.clock[0]}+{self.clock[1]}" if self.clock else "-"
         h["Result"] = result
@@ -250,7 +221,7 @@ def start(band: int, color: str, clock: str = "none") -> dict:
     with _LOCK:
         _SESSIONS[gid] = gm
     first = gm.maia_move() if gm.me == chess.BLACK else None
-    _save(gid, gm)            # one saved game at a time: this replaces any paused one
+    _save(gid, gm)
     return {"id": gid, "color": color, "band": gm.band, "clock": clock if ck else "none", "maia": first, **gm.state()}
 
 
@@ -269,7 +240,6 @@ def _sans(board: chess.Board) -> list[str]:
 
 
 def pause(gid: str, spent: float = 0.0) -> dict:
-    """Stops the clocks: keeps how long you'd thought on this move and saves the game."""
     gm = _get(gid)
     if gm.board.turn == gm.me:
         gm.pending = max(0.0, float(spent or 0))
@@ -279,7 +249,6 @@ def pause(gid: str, spent: float = 0.0) -> dict:
 
 
 def resume(gid: str) -> dict:
-    """Carries on a paused game, after a restart too (rebuilt from the saved copy)."""
     gm = _get(gid)
     gm.paused = False
     _save(gid, gm)
@@ -293,7 +262,7 @@ def _get(gid: str) -> Game:
         sv = _saved()
         if not sv or sv.get("id") != gid:
             raise KeyError("that game has ended; start a new one")
-        gm = Game.restore(sv)          # after a restart or an idle hour
+        gm = Game.restore(sv)
         with _LOCK:
             gm = _SESSIONS.setdefault(gid, gm)
     gm.last = time.time()
@@ -310,6 +279,7 @@ def move(gid: str, uci: str, spent: float = 0.0) -> dict:
     if mv not in gm.board.legal_moves:
         raise ValueError("that move isn't legal here")
     san = gm.board.san(mv)
+    was = (dict(gm.left) if gm.left is not None else None, list(gm.clocks), gm.pending, gm.paused)
     gm._book(gm.me, max(0.0, float(spent or 0)))
     if gm.left is not None and gm.left[gm.me] <= 0:
         return _end(gid, gm, "0-1" if gm.me == chess.WHITE else "1-0", "time", you=None)
@@ -319,7 +289,12 @@ def move(gid: str, uci: str, spent: float = 0.0) -> dict:
     if end:
         return _end(gid, gm, *end, you=you)
     gm.pending, gm.paused = 0.0, False
-    reply = gm.maia_move()
+    try:
+        reply = gm.maia_move()
+    except Exception:
+        gm.board.pop()
+        gm.left, gm.clocks, gm.pending, gm.paused = was
+        raise
     end = gm.ended()
     if end:
         return _end(gid, gm, *end, you=you, reply=reply)
@@ -329,7 +304,7 @@ def move(gid: str, uci: str, spent: float = 0.0) -> dict:
 
 def _end(gid: str, gm: Game, result: str, why: str, you=None, reply=None) -> dict:
     if why == "time" and gm.board.has_insufficient_material(not gm.me):
-        result, why = "1/2-1/2", "timeout vs insufficient material"    # Maia couldn't have mated: a draw
+        result, why = "1/2-1/2", "timeout vs insufficient material"
     summary = gm.finish(result, why)
     st = gm.state()
     with _LOCK:
@@ -345,7 +320,6 @@ def resign(gid: str) -> dict:
 
 
 def flag(gid: str) -> dict:
-    """Your clock ran out while you were thinking."""
     gm = _get(gid)
     if gm.left is None:
         raise ValueError("this game has no clock")
@@ -353,7 +327,6 @@ def flag(gid: str) -> dict:
 
 
 def _reap(idle: float = 3600) -> None:
-    """Frees games nobody has touched for an hour; the saved copy stays, so they can be resumed."""
     now = time.time()
     with _LOCK:
         stale = [k for k, g in _SESSIONS.items() if now - g.last > idle]

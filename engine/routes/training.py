@@ -1,7 +1,3 @@
-"""
-Training: the Board's live engine, puzzles and saved variations, convert-the-win drills, Play against Maia.
-"""
-
 from __future__ import annotations
 
 import urllib.parse
@@ -17,7 +13,6 @@ import store
 
 @route("GET", r"/api/play")
 def api_play(body, q):
-    """V10: what Play can offer (Maia bands installed, last choices, recent games)."""
     return play.options()
 
 
@@ -43,14 +38,13 @@ def api_play_move(body, q, pid):
 
 @route("POST", r"/api/play/(?P<pid>[0-9a-f]+)/(?P<act>resign|flag|pause|resume)")
 def api_play_end(body, q, pid, act):
-    """Resign, flag, or pause / resume (V11: the game is saved and the clocks stop)."""
     try:
         if act in ("pause", "resume"):
             return play.pause(pid, (body or {}).get("spent") or 0) if act == "pause" else play.resume(pid)
         return play.resign(pid) if act == "resign" else play.flag(pid)
     except KeyError as e:
         raise ApiError(404, str(e).strip("'\""))
-    except (ValueError, RuntimeError) as e:     # RuntimeError: lc0 or the net went missing since
+    except (ValueError, RuntimeError) as e:
         raise ApiError(400, str(e))
 
 
@@ -90,13 +84,13 @@ def _live_opts():
     return {"Threads": max(1, int(s.get("threads", 2))), "Hash": 128}
 
 
-LIVE = live.Live(lambda: engines._which("stockfish", store.get_settings().get("stockfish_path", "")), _live_opts)
+LIVE = live.Live(lambda: engines.find("stockfish", store.get_settings().get("stockfish_path", "")), _live_opts)
 
 
-STRENGTH = {   # analysis-board engine: how deep, how many cores, how long per position
+STRENGTH = {
     "low": {"depth": 14, "threads": 1, "time": 15},
     "medium": {"depth": 20, "threads": 2, "time": 45},
-    "high": {"depth": 30, "threads": 0, "time": 90},   # 0 = the Threads setting
+    "high": {"depth": 30, "threads": 0, "time": 90},
 }
 
 
@@ -141,12 +135,6 @@ def api_puzzle_result(body, q, pid):
         raise ApiError(404, "no such puzzle")
     except ValueError as e:
         raise ApiError(400, str(e))
-
-
-@route("GET", r"/api/puzzles/stats")
-def api_puzzle_stats(body, q):
-    puzzles.scan()
-    return puzzles.stats()
 
 
 @route("GET", r"/api/variations")

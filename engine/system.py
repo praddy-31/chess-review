@@ -1,23 +1,3 @@
-"""
-Everything that differs between macOS, Windows and Linux, in one place.
-
-  data_dir()       where chess.sqlite lives (the native shell's main.rs uses the
-                   same folders: keep them in step)
-                     macOS    ~/Library/Application Support/Chess Review
-                     Windows  %APPDATA%\\Chess Review
-                     Linux    $XDG_DATA_HOME/chess-review (~/.local/share/chess-review)
-  downloads_dir()  where exports are saved
-  engine_dirs()    folders searched for stockfish / lc0 beyond the PATH (apps
-                   started from Finder or a desktop menu get a short PATH)
-  reveal(folder)   shows a folder in Finder / Explorer / the file manager
-  open_url(url)    opens a link in the default browser
-  low_priority()   how to start an engine so the computer stays responsive
-  setup()          the install commands the Setup page shows on this system
-
-The release is a macOS app; Windows and Linux are build-from-source and
-community-supported (README).
-"""
-
 from __future__ import annotations
 
 import os
@@ -42,7 +22,7 @@ def data_dir() -> str:
 
 def downloads_dir() -> str:
     if LINUX:
-        try:   # the desktop's own name for it (localised on some systems)
+        try:
             out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=3).stdout.strip()
             if out and out != os.path.expanduser("~") and os.path.isdir(out):
                 return out
@@ -52,18 +32,17 @@ def downloads_dir() -> str:
 
 
 def engine_dirs() -> list[str]:
-    if "CHESS_REVIEW_ENGINE_DIRS" in os.environ:   # override (the UI test's clean computer sets it empty)
+    if "CHESS_REVIEW_ENGINE_DIRS" in os.environ:
         return [d for d in os.environ["CHESS_REVIEW_ENGINE_DIRS"].split(os.pathsep) if d]
     if MAC:
         return ["/opt/homebrew/bin", "/usr/local/bin"]
-    if WINDOWS:   # winget's command links
+    if WINDOWS:
         local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
         return [os.path.join(local, "Microsoft", "WinGet", "Links")]
     return ["/usr/games", "/usr/local/bin", "/snap/bin", os.path.expanduser("~/.local/bin")]
 
 
 def reveal(folder: str) -> bool:
-    """Shows a folder in the system's file manager."""
     cmd = ["open", folder] if MAC else ["explorer", folder] if WINDOWS else ["xdg-open", folder]
     try:
         subprocess.Popen(cmd)
@@ -80,7 +59,6 @@ def open_url(url: str) -> None:
 
 
 def low_priority(cmd: str) -> "str | list[str]":
-    """An engine command at low priority (nice 10) where that exists."""
     nice = None if WINDOWS else shutil.which("nice") or ("/usr/bin/nice" if os.path.exists("/usr/bin/nice") else None)
     return [nice, "-n", "10", cmd] if nice else cmd
 
@@ -89,12 +67,10 @@ def file_manager() -> str:
     return "Finder" if MAC else "Explorer" if WINDOWS else "the file manager"
 
 
-MAIA_BANDS = [1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900]   # the nets the Maia project publishes
+MAIA_BANDS = [1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900]
 
 
 def setup(data: str, maia_bands: "list[int] | None" = None) -> dict:
-    """What the Setup page shows: the shell to paste into and one command per part.
-    maia_bands: the nets to download (default all; Setup passes the missing ones)."""
     weights = " ".join(str(b) for b in (maia_bands or MAIA_BANDS))
     maia_url = "https://github.com/CSSLab/maia-chess/raw/master/maia_weights/maia-{r}.pb.gz"
     book_url = "https://github.com/niklasf/python-chess/raw/master/data/polyglot/performance.bin"
@@ -126,6 +102,5 @@ def setup(data: str, maia_bands: "list[int] | None" = None) -> dict:
 
 
 def install_hint(name: str = "stockfish") -> str:
-    """One line for an error message: how to get the engine here."""
     s = setup(data_dir())
     return f"{name.capitalize()} not found. " + (f"Install it with: {s[name]}" if s.get(name) else s.get(f"{name}_note", ""))

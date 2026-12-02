@@ -1,7 +1,3 @@
-"""
-Openings: the tree, repertoire, theory search, drills and line-by-line study.
-"""
-
 from __future__ import annotations
 
 import json
@@ -44,16 +40,11 @@ def api_op_scan(body, q):
     return repertoire.scan(color, tc, since)
 
 
-@route("GET", r"/api/openings/index")
-def api_op_index(body, q):
-    return repertoire.INDEXER.status
-
-
 @route("POST", r"/api/repertoire")
 def api_rep_set(body, q):
     b = body or {}
     try:
-        return repertoire.set_move(b.get("color", ""), list(b.get("moves") or []), b.get("uci"))
+        return study.set_move(b.get("color", ""), list(b.get("moves") or []), b.get("uci"))
     except ValueError as e:
         raise ApiError(400, str(e))
 
@@ -65,7 +56,7 @@ def api_rep_build(body, q):
     repertoire.INDEXER.run()
     period = str(b.get("period") or "")
     since = time.strftime("%Y-%m-%d", time.gmtime(time.time() - int(period) * 86400)) if period.isdigit() else ""
-    return repertoire.build_from_games(color, store.my_rating(), b.get("tc", ""), since)
+    return study.build_from_games(color, store.my_rating(), b.get("tc", ""), since)
 
 
 @route("GET", r"/api/theory/search")
@@ -107,26 +98,10 @@ def api_rep_coverage(body, q):
     return repertoire.coverage(color)
 
 
-@route("GET", r"/api/drills")
-def api_drills(body, q):
-    return repertoire.drill_queue((q.get("color") or [""])[0], (q.get("more") or ["0"])[0] == "1", (q.get("opening") or [""])[0])
-
-
-@route("POST", r"/api/drills/result")
-def api_drill_result(body, q):
-    b = body or {}
-    try:
-        return repertoire.drill_result(b.get("color", ""), b.get("epd", ""), b.get("result", ""))
-    except KeyError:
-        raise ApiError(404, "no such repertoire move")
-    except ValueError as e:
-        raise ApiError(400, str(e))
-
-
 @route("GET", r"/api/study")
 def api_study(body, q):
     try:
-        study.apply_games()          # new games that left a reviewed line move it one step back
+        study.apply_games()
     except Exception:
         pass
     ov = study.overview()
@@ -162,7 +137,6 @@ def api_study_due(body, q):
 
 @route("POST", r"/api/study/level")
 def api_study_level(body, q):
-    """Changes how long an opening you learn goes (1-5) and rebuilds its lines."""
     b = body or {}
     color, name, level = b.get("color", ""), b.get("opening", ""), int(b.get("level") or 3)
     entry = theory.by_name(name)

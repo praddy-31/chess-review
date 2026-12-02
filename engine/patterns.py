@@ -1,19 +1,3 @@
-"""
-Recurring mistakes (V7): your errors grouped by what went wrong, across all
-analysed games.
-
-Each of your Mistakes and Blunders is read with the motif detector (the same
-one behind the one-line verdicts): what the opponent's best reply does to you
-(you walk into a fork, leave a piece hanging...). Missed chances are grouped by
-what you missed. A pattern needs 3+ cases. For each: how often (per 10
-analysed games), lately (last 30 days) against before, the most common detail
-("knight fork"), recent examples, and the puzzles made from those positions so
-you can practise exactly them.
-
-Each game is read once and its cases kept in `pattern_cases` until it is re-analysed
-or the grading changes, so a new game costs a fraction of a second.
-"""
-
 from __future__ import annotations
 
 import json
@@ -56,7 +40,6 @@ def _detail(kind: str, d: str):
 
 
 def _cases(review_json: str, th) -> list:
-    """Your errors in one game, as (kind, motif, detail, pp, ply, move, verdict, severity)."""
     from payload import review_payload
     pl = review_payload(store.review_from_json(review_json, th))
     me = pl["player"]
@@ -80,8 +63,7 @@ _LOCK = threading.Lock()
 
 
 def build(force: bool = False) -> dict:
-    """Patterns over all analysed games; each game is read once (until it is re-analysed or the grading changes)."""
-    with _LOCK:            # the start-up warm-up and a request may arrive together
+    with _LOCK:
         return _build_locked(force)
 
 
@@ -101,7 +83,7 @@ def _build_locked(force: bool) -> dict:
             cs = []
         with store.db() as con:
             con.execute("INSERT OR REPLACE INTO pattern_cases VALUES (?,?,?)", (gid, st, json.dumps(cs)))
-    bots = store.maia_counted()     # read before the connection below: a second one would wait on its write
+    bots = store.maia_counted()
     with store.db() as con:
         con.execute("DELETE FROM pattern_cases WHERE game_id NOT IN (SELECT game_id FROM reviews)")
         rows = con.execute("SELECT p.game_id, p.cases, g.played_at, g.white, g.black, g.player_color FROM pattern_cases p "
@@ -149,6 +131,6 @@ def _build_locked(force: bool) -> dict:
                     "cost": round(g["pp"] / g["n"]), "examples": g["examples"][:6],
                     "puzzles": [e["puzzle"] for e in g["examples"] if e["puzzle"]]})
     out.sort(key=lambda p: (-p["n"] * p["cost"], -p["n"]))
-    for p in out:          # the puzzles: every case of the pattern that has one, not only the examples shown
+    for p in out:
         p["puzzles"] = [f"{e['game_id']}:{e['ply']}" for e in groups[(p["kind"], p["motif"])]["examples"] if e["puzzle"]]
     return {"analysed": analysed, "recent_games": games_recent, "patterns": out[:8]}

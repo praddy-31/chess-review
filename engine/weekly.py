@@ -1,30 +1,16 @@
-"""
-Weekly note (V7): one Markdown note per week, to copy into Obsidian.
-
-Copy only - the app never writes into your vault. Monday to Sunday, local
-time. Everything in it comes from your games and the app's own numbers.
-"""
-
 from __future__ import annotations
 
-import datetime as _dt
 from collections import Counter
 from typing import Optional
 
+import dates
 import store
 
 
-def week_bounds(offset: int = 0, today: Optional[_dt.date] = None) -> tuple[_dt.date, _dt.date]:
-    """Monday and Sunday of this week (offset 0) or an earlier one (offset -1, -2 ...)."""
-    t = today or _dt.date.today()
-    mon = t - _dt.timedelta(days=t.weekday()) + _dt.timedelta(weeks=offset)
-    return mon, mon + _dt.timedelta(days=6)
-
-
 def note(offset: int = 0) -> dict:
-    mon, sun = week_bounds(offset)
-    a, b = mon.isoformat(), (sun + _dt.timedelta(days=1)).isoformat()
-    games = [g for g in store.list_games(record_only=True) if g.get("me") and a <= (g.get("played_at") or "")[:10] < b]
+    mon, sun = dates.week_bounds(offset)
+    a, b = mon.isoformat(), sun.isoformat()
+    games = [g for g in store.list_games(record_only=True) if g.get("me") and a <= (g.get("played_at") or "")[:10] <= b]
     games.sort(key=lambda g: g.get("played_at") or "")
     iso = mon.isocalendar()
     title = f"Chess week {iso[0]}-W{iso[1]:02d}"
@@ -98,7 +84,7 @@ def _focus() -> str:
 def _study(a: str, b: str) -> str:
     try:
         with store.db() as con:
-            rows = con.execute("SELECT kind, result FROM study_log WHERE day >= ? AND day < ?", (a, b)).fetchall()
+            rows = con.execute("SELECT kind, result FROM study_log WHERE day BETWEEN ? AND ?", (a, b)).fetchall()
     except Exception:
         return ""
     if not rows:

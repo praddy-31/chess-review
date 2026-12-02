@@ -9,8 +9,8 @@ it before you spend time on code.
 
 These are settled; a change that goes against them won't be merged.
 
-- **Local and private.** The network is used only for what the README's
-  Privacy section lists. No telemetry, no accounts, no cloud services, no
+- **Local and private.** The network is used only for what the guide's
+  [Privacy](docs/GUIDE.md#privacy) section lists. No telemetry, no accounts, no cloud services, no
   update checks.
 - **Nothing happens on its own.** Games arrive when you press Sync or paste
   them; only games you pick are analysed. No background polling.
@@ -22,7 +22,7 @@ These are settled; a change that goes against them won't be merged.
 
 ## Getting started
 
-Follow "Build from source" in the README. Running the engine in a browser
+Follow [Build from source](docs/GUIDE.md#build-from-source) in the guide. Running the engine in a browser
 (`engine/server.py --port 8520 --token dev`) is the quickest loop: the UI has no
 build step, so reload the page after editing `web/`.
 
@@ -31,16 +31,18 @@ through them. `docs/GRADING.md` has the rules behind every label, puzzle and dri
 
 ## Checks
 
-Both must pass before a pull request:
+All of these must pass before a pull request (CI runs them):
 
 ```bash
-cd engine && .venv/bin/python3 selftest.py              # ~280 checks, a few minutes, needs Stockfish
+cd engine && .venv/bin/python3 selftest.py              # ~450 checks, about a minute, needs Stockfish
 engine/.venv/bin/python3 tools/ui_test.py               # every screen in headless Chromium; screenshots in shots/
-node --check web/*.js                                    # quick syntax check after JS edits
+for f in web/*.js; do node --check "$f"; done           # syntax check, file by file
+node --test tests/web/*.test.js                          # the page's pure helpers
+cd tauri/src-tauri && cargo clippy --release --locked -- -D warnings   # Rust changes; after a build
 ```
 
 The UI test needs Playwright once:
-`engine/.venv/bin/pip install playwright && engine/.venv/bin/python3 -m playwright install chromium`.
+`engine/.venv/bin/pip install playwright==1.64.0 && engine/.venv/bin/python3 -m playwright install chromium`.
 
 - Add a self-test for every engine change and a UI check for every screen change.
   A bug fix comes with a test that fails without it.
@@ -57,7 +59,7 @@ The UI test needs Playwright once:
 - **The engine owns the logic;** the UI renders what `/api/...` returns.
 - **Never break an existing database.** New tables go in their module's `SCHEMA`
   with `CREATE TABLE IF NOT EXISTS`; new columns through the `ALTER TABLE` list in
-  `store.connect()`. New settings go in `DEFAULT_SETTINGS` (`engine/store.py`) with a comment.
+  `store._setup()` (or the module's schema function). New settings go in `DEFAULT_SETTINGS` (`engine/store.py`) with a comment.
 - **Paths may contain spaces.** Quote them.
 - **Every platform difference goes in `engine/system.py`** (and `tauri/src-tauri/src/main.rs`
   for the shell), not scattered through the code.
@@ -88,7 +90,7 @@ spelling in the UI and the docs.
 
 Use the bug template. Most useful: your system and the app's version, what you
 did, what you expected, and the end of `engine.log` from the data folder (the
-README lists where it is). Please check the log for anything you'd rather not
+guide's [Your data](docs/GUIDE.md#your-data) lists where it is). Please check the log for anything you'd rather not
 share before pasting it.
 
 ## Licence

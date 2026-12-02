@@ -1,20 +1,3 @@
-"""
-Follow Palette (V11): take the app's colours from the Palette theme switcher.
-
-Palette (a separate, optional app) rewrites ~/.config/palette/current/chess-review.json
-on every theme switch: the theme's named colours as plain "#rrggbb" values (the same
-contract as its Habit Tracker file). When the "Follow Palette" setting is on (off by
-default) the page asks /api/palette every couple of seconds; this module reads the file,
-accepts it only if every colour is plain #rrggbb, and works out the app's CSS variables.
-
-What follows the theme: the page, cards, text, chart lines and the accent. What doesn't:
-the move-label colours (they carry meaning, the same on every theme) and the board
-(its own setting). An accent in the reds, oranges and yellows would read as an error
-label, so then the theme's blue, magenta or cyan stands in for it.
-
-Only a local file is read; nothing here touches the network.
-"""
-
 from __future__ import annotations
 
 import colorsys
@@ -26,7 +9,7 @@ from typing import Optional
 KEYS = ["background", "dark_background", "lighter_background", "selection", "muted", "foreground",
         "dark_foreground", "light_foreground", "bright_foreground", "accent", "red", "orange", "yellow",
         "green", "cyan", "blue", "magenta"]
-MAX_BYTES = 16 * 1024          # the real file is under 1 KB
+MAX_BYTES = 16 * 1024
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
@@ -39,7 +22,6 @@ def colours_file() -> str:
 
 
 def parse(text: str) -> Optional[dict]:
-    """The colours, or None unless every one is a plain #rrggbb."""
     try:
         o = json.loads(text)
     except (ValueError, TypeError):
@@ -57,7 +39,6 @@ def parse(text: str) -> Optional[dict]:
     return c
 
 
-# ---- colour helpers -----------------------------------------------------------------
 def _rgb(h: str) -> tuple[int, int, int]:
     return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
 
@@ -85,7 +66,6 @@ def contrast(a: str, b: str) -> float:
 
 
 def readable(col: str, page: str, ink: str, target: float = 3.0) -> str:
-    """Nudges a colour toward the text colour until it reads on the page."""
     c = col
     for i in range(1, 7):
         if contrast(c, page) >= target:
@@ -95,7 +75,6 @@ def readable(col: str, page: str, ink: str, target: float = 3.0) -> str:
 
 
 def _warm(h: str) -> bool:
-    """Red, orange or yellow and clearly coloured: would read like an error label."""
     r, g, b = (v / 255 for v in _rgb(h))
     hue, light, sat = colorsys.rgb_to_hls(r, g, b)
     deg = hue * 360
@@ -103,7 +82,6 @@ def _warm(h: str) -> bool:
 
 
 def accent(c: dict) -> str:
-    """The theme's accent, unless it's warm: then the first of blue, magenta, cyan that isn't."""
     if not _warm(c["accent"]):
         return c["accent"]
     for k in ("blue", "magenta", "cyan"):
@@ -113,12 +91,11 @@ def accent(c: dict) -> str:
 
 
 def css_vars(c: dict) -> dict:
-    """The app's variables (web/styles.css themes) from Palette's colours."""
     dark = c["mode"] != "light"
     page, ink = c["background"], c["foreground"]
     acc = accent(c)
     on_acc = page if contrast(acc, page) >= contrast(acc, c["bright_foreground"]) else c["bright_foreground"]
-    sunk = not dark and lum(c["lighter_background"]) < lum(page)   # light themes often raise by darkening
+    sunk = not dark and lum(c["lighter_background"]) < lum(page)
     r, g, b = _rgb(ink)
     return {
         "--page": page,
@@ -145,7 +122,6 @@ def _read_capped(path: str) -> Optional[str]:
 
 
 def status() -> dict:
-    """What Settings' setup check shows, plus the variables when the file is good."""
     path = colours_file()
     text = _read_capped(path)
     c = parse(text) if text else None
@@ -155,7 +131,7 @@ def status() -> dict:
         mtime = None
     return {
         "installed": os.path.isdir(folder()),
-        "active": os.path.isdir(os.path.join(folder(), "current")),   # a theme has been picked once
+        "active": os.path.isdir(os.path.join(folder(), "current")),
         "file": text is not None,
         "valid": c is not None,
         "modified": mtime,

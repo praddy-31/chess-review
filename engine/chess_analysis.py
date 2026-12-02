@@ -1,45 +1,3 @@
-"""
-Core analysis engine for the chess review tool.
-
-Pipeline:
-  1. Parse a PGN (pasted text, a Lichess game URL, or a chess.com game URL
-     plus your chess.com username).
-  2. Walk the game move by move with Stockfish, recording the evaluation
-     before and after every move, the engine's best line, and the
-     refutation of the move actually played. For the reviewed player's
-     moves, two extra shallow "null-move" probes detect threats (is the
-     opponent threatening something? does my best move create a threat?).
-  3. Optionally query Maia (a human-like, rating-conditioned neural net
-     running on lc0) at each of the player's positions for the *policy*
-     probability of every move - i.e. how likely a human at that rating is
-     to find the engine's best move, and how likely they were to play the
-     move actually played.
-  4. Classify every move on independent axes, from the raw data alone (no
-     engine access needed, so thresholds can be re-applied instantly):
-
-       severity   Best / Good / Inaccuracy / Mistake / Blunder, by the drop
-                  in *win probability* (percentage points), not raw
-                  centipawns - so losing 2 pawns of eval at +19 is nothing
-                  and losing 2 pawns at 0.00 is a mistake.
-       missed     a much stronger continuation existed while your move
-                  still left you at least equal (or you missed a forced
-                  mate). Independent of severity.
-       standing   Winning / Balanced / Losing - who was better before the move.
-       phase      Attack / Defense / Neutral - who had a concrete threat,
-                  from the null-move probes.
-       type       Opening / Tactical / Positional / Endgame. Opening and
-                  Endgame are the game's phase (Lichess's divider); in the
-                  middlegame, for a bad move
-                  the type comes from its *refutation* (did the opponent's
-                  best reply win material or mate?); for a good or
-                  missed-opportunity move, from the best line.
-
-Everything here is engine-agnostic UCI plumbing (python-chess's chess.engine
-for Stockfish, a small direct UCI driver for lc0/Maia) plus pure-Python
-classification, so it has no Streamlit dependency and can be run from a
-script (see selftest.py).
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -51,7 +9,6 @@ import queue
 import re
 import subprocess
 import threading
-from datetime import date
 from typing import Optional
 
 import chess
@@ -59,55 +16,24 @@ import chess.engine
 import chess.pgn
 import chess.polyglot
 
+import dates
 from divider import game_phases
 
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
 @dataclasses.dataclass
 class Thresholds:
-    # Severity, in percentage points of win probability lost vs. the best move.
-    # Defaults are chess.com's bands (Oct 2026 decision; Lichess uses 10/20/30).
     inaccuracy_pp: float = 5.0
     mistake_pp: float = 10.0
     blunder_pp: float = 20.0
-    # Missed opportunity: best move was >= this many cp better than yours ...
     missed_opportunity_cp: int = 150
-    # ... and your move still left you at least this good (cp, your point of
-    # view; slightly negative allows for engine noise around 0.00).
     missed_still_ok_cp: int = -50
-    # Opening: used as the hard cap when a book is loaded, and as the whole
-    # rule when it isn't (ply = half-moves; 20 ply = 10 full moves).
     opening_ply: int = 20
-    # Endgame: total non-pawn material (Q=9, R=5, B=3, N=3, both sides) at or
-    # below this. Only a fallback for a move classified without its game: a
-    # game's phases come from Lichess's divider (divider.py).
     endgame_material: int = 14
-    # Standing: |eval| >= this (cp) is Winning / Losing rather than Balanced.
     winning_cp: int = 100
-    # Threat probes: a "free move" for a side must gain at least this many cp
-    # to count as a real threat.
     threat_cp: int = 150
-    # Type: an eval swing of at least this many cp is treated as tactical even
-    # when no material changes hands within the line's horizon (a 3-pawn
-    # swing with "nothing happening" is a hidden tactic, not a positional
-    # nuance).
     tactical_swing_cp: int = 300
-    # Great (chess.com: "critical to the outcome"), either
-    #  - the only good move: the second-best move would have cost at least
-    #    great_pp points of win chance (and you weren't already won), or
-    #  - it turns the game after the opponent's mistake: losing -> equal or
-    #    equal -> winning, and the second-best move would have kept less than
-    #    half of that swing.
     great_pp: float = 20.0
     great_max_win: float = 95.0
-    # Brilliant (chess.com: "a good piece sacrifice"): the engine's move leaves
-    # you at least this much material down after a short capture-only search
-    # (Q=9 R=5 B=N=3 P=1), some other move would have kept that material (not
-    # forced: no check escapes or pieces lost anyway), you weren't already
-    # winning big, and you're not worse afterwards.
     brilliant_sac: int = 2
     brilliant_max_win: float = 90.0
 
@@ -115,85 +41,77 @@ class Thresholds:
 MATERIAL_ENDGAME = {chess.QUEEN: 9, chess.ROOK: 5, chess.BISHOP: 3, chess.KNIGHT: 3}
 MATERIAL_FULL = {chess.QUEEN: 9, chess.ROOK: 5, chess.BISHOP: 3, chess.KNIGHT: 3, chess.PAWN: 1}
 
-MATE_VALUE = 100_000  # comparable-scale value of a mate score
+MATE_VALUE = 100_000
+MATE_CP = 1000
 
-
-# ---------------------------------------------------------------------------
-# Data model
-# ---------------------------------------------------------------------------
 
 @dataclasses.dataclass
 class PlyData:
-    """Raw engine facts about one half-move. Everything a classifier needs,
-    nothing that depends on thresholds. Evals are from the MOVER's point of
-    view (positive = good for the side that made this move)."""
     ply: int
     move_number: int
-    color: str                      # "White" | "Black" - who moved
+    color: str
     played_san: str
     played_uci: str
     best_san: str
     best_uci: str
     fen_before: str
     fen_after: str
-    cp_before: Optional[int]        # eval of the position before the move (= eval of best play)
+    cp_before: Optional[int]
     mate_before: Optional[int]
-    cp_after: Optional[int]         # eval after the played move
+    cp_after: Optional[int]
     mate_after: Optional[int]
-    best_line_san: list[str]        # engine's PV from the position before the move
-    refutation_san: list[str]       # opponent's best line after the played move
-    material_before: int            # non-pawn material, both sides (endgame detection)
+    best_line_san: list[str]
+    refutation_san: list[str]
+    material_before: int
     in_book: bool
     delivered_mate: bool
     game_over_after: bool
-    opp_threat: Optional[bool] = None   # opponent had a concrete threat against me
-    my_threat: Optional[bool] = None    # my best move creates a concrete threat
-    opp_threat_san: Optional[str] = None  # what the opponent was threatening (their best free move)
-    clock_after: Optional[float] = None   # seconds left on the mover's clock after this move ([%clk])
-    time_spent: Optional[float] = None    # seconds the mover spent on this move (needs two clocks + increment)
+    opp_threat: Optional[bool] = None
+    my_threat: Optional[bool] = None
+    opp_threat_san: Optional[str] = None
+    clock_after: Optional[float] = None
+    time_spent: Optional[float] = None
     maia_top_san: Optional[str] = None
-    maia_prob_best: Optional[float] = None    # Maia's probability of the engine's best move
-    maia_prob_played: Optional[float] = None  # Maia's probability of the move actually played
-    tactical_refutation: bool = False        # opponent's best reply wins material / mates
-    tactical_best_line: bool = False         # best line wins material / mates
-    # added in analysis version 2 (None in older reviews)
-    second_cp: Optional[int] = None          # eval of the second-best move, mover's view (MultiPV 2)
+    maia_prob_best: Optional[float] = None
+    maia_prob_played: Optional[float] = None
+    tactical_refutation: bool = False
+    tactical_best_line: bool = False
+    second_cp: Optional[int] = None
     second_mate: Optional[int] = None
-    n_legal: Optional[int] = None            # legal moves in the position before the move
-    book_move: Optional[bool] = None         # played move is in the Polyglot book (None: no book)
-    sac_points: Optional[int] = None         # material the move gives up, still not regained 2 moves later
-    recapture: bool = False                  # move takes back on the square the opponent just captured on
+    n_legal: Optional[int] = None
+    book_move: Optional[bool] = None
+    sac_points: Optional[int] = None
+    recapture: bool = False
 
 
 @dataclasses.dataclass
 class MoveReview:
-    """One of the reviewed player's moves, classified."""
     ply: int
     move_number: int
     color: str
-    label: str                     # "15." / "15..."
+    label: str
     played_san: str
     best_san: str
     fen_before: str
     played_uci: str
     best_uci: str
-    eval_before_cp: Optional[int]  # mover's point of view
+    eval_before_cp: Optional[int]
     eval_after_cp: Optional[int]
     mate_before: Optional[int]
     mate_after: Optional[int]
-    eval_before_white: str         # display strings, White's point of view (chess convention)
+    eval_before_white: str
     eval_after_white: str
-    win_before: float              # win probability (%) for the mover
+    win_before: float
     win_after: float
-    pp_loss: float                 # percentage points of win probability lost
-    cp_loss: int                   # raw centipawn loss (capped), kept for the missed-opp gap
-    accuracy: float                # Lichess-style per-move accuracy, 0-100
-    severity: str                  # Best | Good | Inaccuracy | Mistake | Blunder
+    pp_loss: float
+    cp_loss: int
+    accuracy: float
+    severity: str
     missed_opportunity: bool
     missed_reason: str
-    standing: str                  # Winning | Balanced | Losing
-    phase: str                     # Attack | Defense | Neutral
-    move_type: str                 # Opening | Tactical | Positional | Endgame
+    standing: str
+    phase: str
+    move_type: str
     best_line_san: list[str]
     refutation_san: list[str]
     maia_top_san: Optional[str] = None
@@ -202,8 +120,8 @@ class MoveReview:
     phase_why: str = ""
     clock_after: Optional[float] = None
     time_spent: Optional[float] = None
-    special_why: str = ""          # why a move is Brilliant / Great, in words
-    game_phase: str = ""           # Opening | Middlegame | Endgame (Lichess's divider, divider.py)
+    special_why: str = ""
+    game_phase: str = ""
 
 
 @dataclasses.dataclass
@@ -211,9 +129,9 @@ class GameReview:
     headers: dict
     player_color: str
     player_rating: Optional[int]
-    raw: list[PlyData]             # every ply of the game
-    moves: list[MoveReview]        # the reviewed player's moves, classified
-    time_control: str              # "bullet" | "blitz" | "rapid" | "classical" | "unknown"
+    raw: list[PlyData]
+    moves: list[MoveReview]
+    time_control: str
     time_control_raw: str
     maia_used: bool
     maia_error: Optional[str]
@@ -221,19 +139,14 @@ class GameReview:
     engine_name: str
     depth: int
     has_clocks: bool = False
-    opp_moves: list = dataclasses.field(default_factory=list)  # the opponent's moves, classified the same way
+    opp_moves: list = dataclasses.field(default_factory=list)
     analysis_version: int = 1
-    maia_band: Optional[int] = None   # V11: the Maia net's rating used (the game's own rating, nearest net)
+    maia_band: Optional[int] = None
 
 
-ANALYSIS_VERSION = 2  # 2 = MultiPV 2, sacrifice/recapture data, threat probes for both sides
+ANALYSIS_VERSION = 2
 
 
-# ---------------------------------------------------------------------------
-# PGN loading
-# ---------------------------------------------------------------------------
-
-# Lichess game ids are 8 chars; a 12-char id includes the player-side token.
 LICHESS_ID_RE = re.compile(r"lichess\.org/(?:embed/)?([A-Za-z0-9]{8})(?:[A-Za-z0-9]{4})?(?=[/?#]|$)")
 LICHESS_RESERVED = {"analysis", "training", "practice", "tourname", "broadcas", "streamer"}
 CHESSCOM_RE = re.compile(r"chess\.com/(?:game/(?:live|daily)|live/game|daily/game|analysis/game/(?:live|daily))/(\d+)")
@@ -241,9 +154,6 @@ USER_AGENT = "chess-review-local/1.0 (personal game review tool)"
 
 
 def load_pgn_text(raw_input: str, chesscom_username: str = "") -> str:
-    """Accepts raw PGN text, a bare move list, a Lichess game URL, or a
-    chess.com game URL (needs the chess.com username of either player, so
-    the game can be found in their public monthly archive). Returns PGN text."""
     raw_input = raw_input.strip()
     m = LICHESS_ID_RE.search(raw_input)
     if m and m.group(1) not in LICHESS_RESERVED and "\n" not in raw_input:
@@ -273,16 +183,13 @@ def _fetch_lichess_pgn(game_id: str) -> str:
 
 
 def _fetch_chesscom_pgn(game_id: str, username: str) -> str:
-    """chess.com has no per-game public endpoint, but the monthly archive
-    (official API) carries each game's URL and full PGN. Scan the last few
-    months for a game whose URL ends in this id."""
-    today = date.today()
+    today = dates.today_date()
     year, month = today.year, today.month
     for _ in range(4):
         url = f"https://api.chess.com/pub/player/{username.lower()}/games/{year}/{month:02d}"
         try:
             data = json.loads(_http_get(url, "application/json").decode("utf-8"))
-        except Exception as e:  # 404 for months with no games is normal
+        except Exception as e:
             data = {"games": []}
             first_err = e
         for g in data.get("games", []):
@@ -298,7 +205,6 @@ def _fetch_chesscom_pgn(game_id: str, username: str) -> str:
 
 
 def parse_games(pgn_text: str) -> list[chess.pgn.Game]:
-    """Parses every game in the text (a paste can contain several)."""
     games = []
     stream = io.StringIO(pgn_text)
     while True:
@@ -313,28 +219,7 @@ def parse_games(pgn_text: str) -> list[chess.pgn.Game]:
     return games
 
 
-def parse_game(pgn_text: str) -> chess.pgn.Game:
-    return parse_games(pgn_text)[0]
-
-
-def game_label(game: chess.pgn.Game) -> str:
-    h = game.headers
-    return f"{h.get('White', '?')} vs {h.get('Black', '?')} ({h.get('Result', '*')}, {h.get('Date', '?')})"
-
-
-def guess_player_color(game: chess.pgn.Game, usernames: list[str]) -> Optional[str]:
-    names = {u.strip().lower() for u in usernames if u and u.strip()}
-    if not names:
-        return None
-    if game.headers.get("White", "").lower() in names:
-        return "White"
-    if game.headers.get("Black", "").lower() in names:
-        return "Black"
-    return None
-
-
 def time_control_parts(tc: str) -> tuple[Optional[int], int]:
-    """(base seconds, increment seconds) from a PGN TimeControl like '180+2'; (None, 0) if unknown."""
     m = re.match(r"^(\d+)(?:\+(\d+))?$", (tc or "").strip())
     if not m:
         return None, 0
@@ -342,17 +227,14 @@ def time_control_parts(tc: str) -> tuple[Optional[int], int]:
 
 
 def _maia_band(weights_path: Optional[str]) -> Optional[int]:
-    """1300 from '.../maia-1300.pb.gz'."""
     m = re.search(r"maia-(\d{4})", os.path.basename(weights_path or ""))
     return int(m.group(1)) if m else None
 
 
 def time_control_category(tc: str) -> str:
-    """Lichess's categorisation of a PGN TimeControl header ('180+2' etc.):
-    estimated game length = base + 40 * increment seconds."""
     if not tc or tc in ("-", "?"):
         return "unknown"
-    if re.match(r"^\d+/\d+$", tc.strip()):  # chess.com daily: '1/86400' = 1 move per day
+    if re.match(r"^\d+/\d+$", tc.strip()):
         return "daily"
     m = re.match(r"^(\d+)(?:\+(\d+))?$", tc.strip())
     if not m:
@@ -367,21 +249,13 @@ def time_control_category(tc: str) -> str:
     return "classical"
 
 
-# ---------------------------------------------------------------------------
-# Score helpers
-# ---------------------------------------------------------------------------
-
-def _score_to_cp_and_mate(score: chess.engine.PovScore) -> tuple[Optional[int], Optional[int]]:
-    """(cp, mate) from the point of view of the side to move when the engine
-    was asked. Exactly one is not None."""
+def score_to_cp_and_mate(score: chess.engine.PovScore) -> tuple[Optional[int], Optional[int]]:
     if score.is_mate():
         return None, score.relative.mate()
     return score.relative.score(), None
 
 
 def comparable(cp: Optional[int], mate: Optional[int]) -> int:
-    """One number that orders mates above/below all cp scores, faster mate
-    better. mate == 0 means the side to move is checkmated."""
     if mate is not None:
         if mate == 0:
             return -MATE_VALUE
@@ -390,22 +264,24 @@ def comparable(cp: Optional[int], mate: Optional[int]) -> int:
     return cp if cp is not None else 0
 
 
+def mover_cp(cp: Optional[int], mate: Optional[int]) -> Optional[int]:
+    if mate is not None:
+        return MATE_CP if mate >= 0 else -MATE_CP
+    return None if cp is None else max(-MATE_CP, min(MATE_CP, cp))
+
+
 def win_percent(cp: Optional[int], mate: Optional[int]) -> float:
-    """Lichess's centipawn -> win probability mapping (for the side whose
-    point of view the score is in). +100cp ~ 59%, +300 ~ 75%, +800 ~ 95%."""
     if mate is not None:
         return 100.0 if mate > 0 else 0.0
-    cp = max(-1000, min(1000, cp or 0))
+    cp = mover_cp(cp or 0, None)
     return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
 
 
 def move_accuracy(pp_loss: float) -> float:
-    """Lichess's per-move accuracy from win% lost."""
     return max(0.0, min(100.0, 103.1668 * math.exp(-0.04354 * pp_loss) - 3.1669))
 
 
 def fmt_eval_white(cp: Optional[int], mate: Optional[int], mover: str) -> str:
-    """Format a mover-relative score as a conventional White-relative string."""
     sign = 1 if mover == "White" else -1
     if mate is not None:
         if mate == 0:
@@ -427,12 +303,8 @@ def _material(board: chess.Board, values: dict, color: Optional[bool] = None) ->
     return total
 
 
-def _line_is_tactical(board: chess.Board, pv: list[chess.Move], pov: bool,
+def line_is_tactical(board: chess.Board, pv: list[chess.Move], pov: bool,
                       min_material: int = 1, max_plies: int = 8) -> bool:
-    """Does this line, from `board`, end in mate or change the material
-    balance for `pov` by at least `min_material` points? Equal trades don't
-    count: the balance is read at the last quiet moment of the line (after
-    the last non-capture), so a line that stops mid-exchange isn't misread."""
     b = board.copy()
     def balance():
         return _material(b, MATERIAL_FULL, pov) - _material(b, MATERIAL_FULL, not pov)
@@ -447,8 +319,6 @@ def _line_is_tactical(board: chess.Board, pv: list[chess.Move], pov: bool,
             return True
     end = balance()
     if last and last[1]:
-        # Line stops on a capture: if the capturing piece can be taken back,
-        # assume it will be (a pending recapture isn't a material gain).
         mv = last[0]
         piece = b.piece_at(mv.to_square)
         if piece and b.is_attacked_by(b.turn, mv.to_square):
@@ -457,7 +327,7 @@ def _line_is_tactical(board: chess.Board, pv: list[chess.Move], pov: bool,
     return abs(end - start) >= min_material
 
 
-def _san_line(board: chess.Board, pv: list[chess.Move], max_plies: int = 8) -> list[str]:
+def san_line(board: chess.Board, pv: list[chess.Move], max_plies: int = 8) -> list[str]:
     b = board.copy()
     out = []
     for mv in pv[:max_plies]:
@@ -467,14 +337,6 @@ def _san_line(board: chess.Board, pv: list[chess.Move], max_plies: int = 8) -> l
         b.push(mv)
     return out
 
-
-# ---------------------------------------------------------------------------
-# Maia (lc0) driver
-#
-# python-chess's engine wrapper only exposes the chosen move. Maia's real
-# value is the *policy*: the probability it assigns to every legal move,
-# which lc0 prints when VerboseMoveStats is on. So we drive lc0 directly.
-# ---------------------------------------------------------------------------
 
 class MaiaError(RuntimeError):
     pass
@@ -502,7 +364,7 @@ class MaiaEngine:
         self._send(f"setoption name WeightsFile value {weights_path}")
         self._send("setoption name VerboseMoveStats value true")
         self._send("isready")
-        self._wait_for("readyok")  # network loads here; a bad file kills the process
+        self._wait_for("readyok")
 
     def _reader(self):
         try:
@@ -533,9 +395,6 @@ class MaiaEngine:
                 return lines
 
     def policy(self, board: chess.Board) -> dict[str, float]:
-        """{uci move: probability 0..1} for every legal move, from a single
-        network evaluation (no search) - i.e. 'what would a human at this
-        rating play here'."""
         self._send(f"position fen {board.fen()}")
         self._send("go nodes 1")
         lines = self._wait_for("bestmove")
@@ -560,17 +419,12 @@ class MaiaEngine:
                 pass
 
 
-# ---------------------------------------------------------------------------
-# Engine walk (Stockfish + optional Maia) -> raw PlyData
-# ---------------------------------------------------------------------------
-
 def _analyse(engine: chess.engine.SimpleEngine, board: chess.Board, limit: chess.engine.Limit) -> chess.engine.InfoDict:
     info = engine.analyse(board, limit)
     return info[0] if isinstance(info, list) else info
 
 
 def _analyse2(engine: chess.engine.SimpleEngine, board: chess.Board, limit: chess.engine.Limit) -> tuple[dict, Optional[dict]]:
-    """Best and second-best lines (MultiPV 2). Second is None with one legal move."""
     infos = engine.analyse(board, limit, multipv=2)
     if not isinstance(infos, list):
         infos = [infos]
@@ -579,9 +433,6 @@ def _analyse2(engine: chess.engine.SimpleEngine, board: chess.Board, limit: ches
 
 
 def _sacrifice(board_before: chess.Board, move: chess.Move, reply_pv: list[chess.Move], horizon: int = 4) -> int:
-    """Material (mover's view) the move gives up that is still missing after
-    the engine's reply line has run `horizon` plies (two moves each side).
-    If the line stops on a capture, one more ply is allowed for the recapture."""
     pov = board_before.turn
     def bal(b):
         return _material(b, MATERIAL_FULL, pov) - _material(b, MATERIAL_FULL, not pov)
@@ -618,49 +469,23 @@ def analyze_game(
     probe_threats: bool = True,
     progress_cb=None,
 ) -> GameReview:
-    """Runs Stockfish over every move of `game`; returns a GameReview with
-    raw per-ply data and the reviewed player's moves classified with
-    `thresholds`. Re-classify later with `classify_review(review, new_thresholds)`
-    - no engine needed."""
     thresholds = thresholds or Thresholds()
     board = game.board()
     mainline = list(game.mainline_moves())
-    clocks = [node.clock() for node in game.mainline()]  # seconds left after each move, or None
+    clocks = [node.clock() for node in game.mainline()]
     base_secs, increment = time_control_parts(game.headers.get("TimeControl", ""))
     limit = chess.engine.Limit(depth=depth)
     probe_limit = chess.engine.Limit(depth=max(8, depth - 6))
     player_is_white = player_color == "White"
 
-    stockfish = chess.engine.SimpleEngine.popen_uci(engine_path)
-    engine_name = stockfish.id.get("name", "engine")
-    try:
-        stockfish.configure({"Threads": max(1, threads), "Hash": hash_mb})
-    except Exception:
-        pass
-
-    maia, maia_error = None, None
-    if maia_engine_path:
-        try:
-            maia = MaiaEngine(maia_engine_path, maia_weights_path or "")
-        except MaiaError as e:
-            maia_error = str(e)
-
-    book = None
-    if book_path and os.path.exists(book_path):
-        try:
-            book = chess.polyglot.open_reader(book_path)
-        except Exception:
-            book = None
-
+    eng = _Engines(engine_path, threads, hash_mb, maia_engine_path, maia_weights_path, book_path)
     raw: list[PlyData] = []
-    still_in_book = book is not None
+    still_in_book = eng.book is not None
     try:
-        pre_info, pre_second = _analyse2(stockfish, board, limit)
+        pre_info, pre_second = _analyse2(eng.stockfish, board, limit)
 
         for i, move in enumerate(mainline):
             mover_white = board.turn == chess.WHITE
-            mover_color = "White" if mover_white else "Black"
-            is_player = mover_white == player_is_white
             fen_before = board.fen()
             board_before = board.copy()
             san = board.san(move)
@@ -668,127 +493,171 @@ def analyze_game(
 
             pv = pre_info.get("pv") or []
             best_move = pv[0] if pv and pv[0] in board.legal_moves else move
-            cp_before, mate_before = _score_to_cp_and_mate(pre_info["score"])
-            best_val = comparable(cp_before, mate_before)
+            cp_before, mate_before = score_to_cp_and_mate(pre_info["score"])
 
-            book_move = None
-            if book is not None:
-                try:
-                    book_move = any(e.move == move for e in book.find_all(board))
-                except Exception:
-                    book_move = False
-            in_book = False
-            if still_in_book:
-                try:
-                    book.find(board)
-                    in_book = True
-                except (IndexError, KeyError):
-                    still_in_book = False
+            book_move, in_book, still_in_book = _book_facts(eng.book, board, move, still_in_book)
 
             board.push(move)
             delivered_mate = board.is_checkmate()
             game_over = board.is_game_over(claim_draw=True)
-
-            if delivered_mate:
-                # No legal moves to search, and nothing to compute: this is
-                # mate. Score it as "mover has mate in 0 more moves" - the
-                # classifier treats it as the best possible outcome.
-                cp_after, mate_after = None, 0
-                post_info = {"score": chess.engine.PovScore(chess.engine.Mate(0), board.turn), "pv": []}
-                post_second = None
-                refutation = []
-            elif game_over:
-                cp_after, mate_after = 0, None
-                post_info = {"score": chess.engine.PovScore(chess.engine.Cp(0), board.turn), "pv": []}
-                post_second = None
-                refutation = []
-            else:
-                post_info, post_second = _analyse2(stockfish, board, limit)
-                a_cp, a_mate = _score_to_cp_and_mate(post_info["score"])
-                # post_info is from the opponent's point of view - flip to the mover's.
-                cp_after = -a_cp if a_cp is not None else None
-                mate_after = -a_mate if a_mate is not None else None
-                refutation = post_info.get("pv") or []
+            cp_after, mate_after, post_info, post_second = _after_move(
+                eng.stockfish, board, limit, delivered_mate, game_over)
+            refutation = post_info.get("pv") or []
 
             ply = PlyData(
-                ply=i + 1, move_number=move_number, color=mover_color,
+                ply=i + 1, move_number=move_number, color="White" if mover_white else "Black",
                 played_san=san, played_uci=move.uci(),
                 best_san=board_before.san(best_move), best_uci=best_move.uci(),
                 fen_before=fen_before, fen_after=board.fen(),
                 cp_before=cp_before, mate_before=mate_before,
                 cp_after=cp_after, mate_after=mate_after,
-                best_line_san=_san_line(board_before, pv),
-                refutation_san=_san_line(board, refutation),
+                best_line_san=san_line(board_before, pv),
+                refutation_san=san_line(board, refutation),
                 material_before=_material(board_before, MATERIAL_ENDGAME),
                 in_book=in_book, delivered_mate=delivered_mate, game_over_after=game_over,
-                tactical_refutation=_line_is_tactical(board, refutation, pov=mover_white) if refutation else False,
-                tactical_best_line=_line_is_tactical(board_before, pv, pov=mover_white) if pv else False,
+                tactical_refutation=line_is_tactical(board, refutation, pov=mover_white) if refutation else False,
+                tactical_best_line=line_is_tactical(board_before, pv, pov=mover_white) if pv else False,
                 n_legal=board_before.legal_moves.count(), book_move=book_move,
                 sac_points=_sacrifice(board_before, move, refutation),
                 recapture=bool(i > 0 and board_before.move_stack and board_before.is_capture(move)
                                and _was_capture_on(board_before, move.to_square)),
             )
             if pre_second is not None:
-                s_cp, s_mate = _score_to_cp_and_mate(pre_second["score"])
-                ply.second_cp, ply.second_mate = s_cp, s_mate
+                ply.second_cp, ply.second_mate = score_to_cp_and_mate(pre_second["score"])
 
             if probe_threats and not delivered_mate:
+                best_val = comparable(cp_before, mate_before)
                 ply.opp_threat, ply.my_threat, ply.opp_threat_san = _threat_probes(
-                    stockfish, board_before, best_move, pv, best_val, probe_limit, thresholds.threat_cp
+                    eng.stockfish, board_before, best_move, pv, best_val, probe_limit, thresholds.threat_cp
                 )
 
-            if is_player and maia is not None:
-                try:
-                    pol = maia.policy(board_before)
-                    top = max(pol.items(), key=lambda kv: kv[1])[0]
-                    ply.maia_top_san = board_before.san(chess.Move.from_uci(top))
-                    ply.maia_prob_best = pol.get(best_move.uci(), 0.0)
-                    ply.maia_prob_played = pol.get(move.uci(), 0.0)
-                except MaiaError as e:
-                    maia_error = str(e)
-                    maia.quit()
-                    maia = None
-                except Exception as e:  # never let the optional layer break the review
-                    maia_error = f"Maia error: {e}"
-                    maia.quit()
-                    maia = None
+            if eng.maia is not None and mover_white == player_is_white:
+                error = _add_maia_facts(ply, eng.maia, board_before, best_move, move)
+                if error is not None:
+                    eng.drop_maia(error)
 
-            ply.clock_after = clocks[i] if i < len(clocks) else None
-            if ply.clock_after is not None:
-                prev = clocks[i - 2] if i >= 2 else (float(base_secs) if base_secs else None)
-                if prev is not None:
-                    ply.time_spent = max(0.0, prev - ply.clock_after + increment)
+            ply.clock_after, ply.time_spent = _clock_facts(clocks, i, base_secs, increment)
             raw.append(ply)
             pre_info, pre_second = post_info, post_second
             if progress_cb:
                 progress_cb(i + 1, len(mainline))
     finally:
-        try:
-            stockfish.quit()
-        except Exception:
-            pass
-        if maia is not None:
-            maia.quit()
-        if book is not None:
-            book.close()
+        eng.close()
 
     headers = dict(game.headers)
     tc_raw = headers.get("TimeControl", "")
+    maia_used = any(p.maia_prob_best is not None for p in raw)
     review = GameReview(
         headers=headers, player_color=player_color, player_rating=player_rating,
         raw=raw, moves=[], time_control=time_control_category(tc_raw), time_control_raw=tc_raw,
         has_clocks=any(p.clock_after is not None for p in raw),
-        maia_used=any(p.maia_prob_best is not None for p in raw), maia_error=maia_error,
+        maia_used=maia_used, maia_error=eng.maia_error,
         book_used=book_path is not None and os.path.exists(book_path),
-        engine_name=engine_name, depth=depth, analysis_version=ANALYSIS_VERSION,
-        maia_band=_maia_band(maia_weights_path) if any(p.maia_prob_best is not None for p in raw) else None,
+        engine_name=eng.name, depth=depth, analysis_version=ANALYSIS_VERSION,
+        maia_band=_maia_band(maia_weights_path) if maia_used else None,
     )
     classify_review(review, thresholds)
     return review
 
 
+class _Engines:
+    def __init__(self, engine_path: str, threads: int, hash_mb: int,
+                 maia_engine_path: Optional[str], maia_weights_path: Optional[str],
+                 book_path: Optional[str]):
+        self.stockfish = chess.engine.SimpleEngine.popen_uci(engine_path)
+        self.name = self.stockfish.id.get("name", "engine")
+        try:
+            self.stockfish.configure({"Threads": max(1, threads), "Hash": hash_mb})
+        except Exception:
+            pass
+
+        self.maia: Optional[MaiaEngine] = None
+        self.maia_error: Optional[str] = None
+        if maia_engine_path:
+            try:
+                self.maia = MaiaEngine(maia_engine_path, maia_weights_path or "")
+            except MaiaError as e:
+                self.maia_error = str(e)
+
+        self.book = None
+        if book_path and os.path.exists(book_path):
+            try:
+                self.book = chess.polyglot.open_reader(book_path)
+            except Exception:
+                self.book = None
+
+    def drop_maia(self, error: str) -> None:
+        self.maia_error = error
+        self.maia.quit()
+        self.maia = None
+
+    def close(self) -> None:
+        try:
+            self.stockfish.quit()
+        except Exception:
+            pass
+        if self.maia is not None:
+            self.maia.quit()
+        if self.book is not None:
+            self.book.close()
+
+
+def _book_facts(book, board: chess.Board, move: chess.Move, still_in_book: bool) -> tuple[Optional[bool], bool, bool]:
+    book_move = None
+    if book is not None:
+        try:
+            book_move = any(e.move == move for e in book.find_all(board))
+        except Exception:
+            book_move = False
+    in_book = False
+    if still_in_book:
+        try:
+            book.find(board)
+            in_book = True
+        except (IndexError, KeyError):
+            still_in_book = False
+    return book_move, in_book, still_in_book
+
+
+def _after_move(engine: chess.engine.SimpleEngine, board: chess.Board, limit: chess.engine.Limit,
+                delivered_mate: bool, game_over: bool) -> tuple[Optional[int], Optional[int], dict, Optional[dict]]:
+    if delivered_mate:
+        return None, 0, {"score": chess.engine.PovScore(chess.engine.Mate(0), board.turn), "pv": []}, None
+    if game_over:
+        return 0, None, {"score": chess.engine.PovScore(chess.engine.Cp(0), board.turn), "pv": []}, None
+    post_info, post_second = _analyse2(engine, board, limit)
+    a_cp, a_mate = score_to_cp_and_mate(post_info["score"])
+    cp_after = -a_cp if a_cp is not None else None
+    mate_after = -a_mate if a_mate is not None else None
+    return cp_after, mate_after, post_info, post_second
+
+
+def _add_maia_facts(ply: PlyData, maia: MaiaEngine, board_before: chess.Board,
+                    best_move: chess.Move, move: chess.Move) -> Optional[str]:
+    try:
+        pol = maia.policy(board_before)
+        top = max(pol.items(), key=lambda kv: kv[1])[0]
+        ply.maia_top_san = board_before.san(chess.Move.from_uci(top))
+        ply.maia_prob_best = pol.get(best_move.uci(), 0.0)
+        ply.maia_prob_played = pol.get(move.uci(), 0.0)
+    except MaiaError as e:
+        return str(e)
+    except Exception as e:
+        return f"Maia error: {e}"
+    return None
+
+
+def _clock_facts(clocks: list, i: int, base_secs: Optional[int], increment: int) -> tuple[Optional[float], Optional[float]]:
+    clock_after = clocks[i] if i < len(clocks) else None
+    if clock_after is None:
+        return None, None
+    prev = clocks[i - 2] if i >= 2 else (float(base_secs) if base_secs else None)
+    if prev is None:
+        return clock_after, None
+    return clock_after, max(0.0, prev - clock_after + increment)
+
+
 def _was_capture_on(board_before: chess.Board, square: int) -> bool:
-    """Did the opponent's last move capture on `square`?"""
     last = board_before.pop()
     try:
         return last.to_square == square and board_before.is_capture(last)
@@ -805,62 +674,38 @@ def _threat_probes(
     limit: chess.engine.Limit,
     threat_cp: int,
 ) -> tuple[bool, bool, Optional[str]]:
-    """Null-move probes.
-    opp_threat: give the opponent a free move (I pass). If their best line
-                then wins material or mates, or their eval jumps by
-                >= threat_cp over what they get against my best move, they
-                were threatening something. Being in check counts automatically.
-    my_threat:  after my best move, give the opponent a free move. If my
-                best line then wins material/mates or my eval jumps by
-                >= threat_cp, my best move carries a threat. A checking best
-                move counts automatically.
-    The material/mate test is what makes this robust when a forced mate is
-    on the board (where raw eval gaps are meaningless)."""
-
     def free_move_gains(b: chess.Board, baseline_val: Optional[int], min_material: int) -> tuple[bool, Optional[str]]:
-        # A fresh board (no null move in the stack) so python-chess sends a
-        # plain FEN rather than warning about null-move history.
         b = chess.Board(b.fen())
         try:
             info = _analyse(engine, b, limit)
         except Exception:
             return False, None
-        cp, mate = _score_to_cp_and_mate(info["score"])  # point of view: the side with the free move
+        cp, mate = score_to_cp_and_mate(info["score"])
         pv = info.get("pv") or []
         first = b.san(pv[0]) if pv and pv[0] in b.legal_moves else None
-        if pv and _line_is_tactical(b, pv, pov=b.turn, min_material=min_material):
+        if pv and line_is_tactical(b, pv, pov=b.turn, min_material=min_material):
             return True, first
         if baseline_val is not None and mate is None and abs(baseline_val) < 5000:
             return comparable(cp, None) - baseline_val >= threat_cp, first
         return False, first
 
-    # --- opponent's threat: in check, or a free move wins >= a pawn / mates /
-    #     gains >= threat_cp. (A hanging pawn is a real defensive concern.)
     if board_before.is_check():
         opp_threat, opp_san = True, "check"
     else:
         b = board_before.copy()
         b.push(chess.Move.null())
         opp_threat, opp_san = free_move_gains(b, -best_val, min_material=1)
-    # --- my threat: best move gives check, or the best line wins >= a piece /
-    #     mates by force. Deliberately stricter than the defensive test, and
-    #     not a null-move probe: a free tempo can almost always pick up a pawn
-    #     somewhere, and a capture "threatens" to keep the piece, neither of
-    #     which is attacking in any useful sense.
     b = board_before.copy()
     b.push(best_move)
     if b.is_check() or b.is_checkmate():
         my_threat = True
     else:
-        my_threat = bool(best_pv) and _line_is_tactical(board_before, best_pv, pov=board_before.turn, min_material=2)
+        my_threat = bool(best_pv) and line_is_tactical(board_before, best_pv, pov=board_before.turn, min_material=2)
     return opp_threat, my_threat, (opp_san if opp_threat else None)
 
 
-# ---------------------------------------------------------------------------
-# Classification (pure; re-runnable with new thresholds)
-# ---------------------------------------------------------------------------
-
 def classify_ply(p: PlyData, t: Thresholds, book_used: bool, game_phase: str = "") -> MoveReview:
+    played_best = p.played_uci == p.best_uci
     best_val = comparable(p.cp_before, p.mate_before)
     played_val = comparable(p.cp_after, p.mate_after)
     win_before = win_percent(p.cp_before, p.mate_before)
@@ -869,102 +714,15 @@ def classify_ply(p: PlyData, t: Thresholds, book_used: bool, game_phase: str = "
         win_after, played_val = 100.0, MATE_VALUE
     pp_loss = max(0.0, win_before - win_after)
     cp_loss = max(0, min(best_val - played_val, 2000))
-    if p.played_uci == p.best_uci:
-        # You played the engine's move: any eval change between the two
-        # searches is depth noise, not a loss.
+    if played_best:
         pp_loss, cp_loss = 0.0, 0
 
-    # --- severity: win-probability drop ---
-    if p.delivered_mate or p.played_uci == p.best_uci or pp_loss < 1.0:
-        severity = "Best"
-    elif pp_loss < t.inaccuracy_pp:
-        severity = "Good"
-    elif pp_loss < t.mistake_pp:
-        severity = "Inaccuracy"
-    elif pp_loss < t.blunder_pp:
-        severity = "Mistake"
-    else:
-        severity = "Blunder"
-
-    special = ""
-    # --- special labels for good moves: Book / Brilliant / Great ---
-    if (severity in ("Best", "Good") and p.ply <= 2 * t.opening_ply and not p.delivered_mate
-            and (p.book_move or _named_opening(p.fen_after))):
-        severity = "Book"            # known theory (Polyglot book or a named opening position)
-    elif severity == "Best" and p.played_uci == p.best_uci and not p.delivered_mate:
-        # sacrifice measured on the board right after the move (exchange count),
-        # not from an engine line cut after a fixed number of moves
-        # (grading v4: after the forced captures, and only when another move kept the material)
-        from sacrifice import sacrifice
-        sac, avoidable = sacrifice(p.fen_before, p.played_uci) if not p.recapture else (0, 0)
-        if (sac >= t.brilliant_sac and avoidable >= t.brilliant_sac
-                and win_before < t.brilliant_max_win and win_after >= 45.0):
-            severity = "Brilliant"   # a sound sacrifice the engine also plays
-            special = (f"a sound sacrifice: after the captures you are {sac} point{'s' if sac != 1 else ''} "
-                       "of material down, and other moves would have kept it")
-        elif ((p.n_legal or 0) > 2 and (p.second_cp is not None or p.second_mate is not None)
-                and "x" not in p.played_san           # taking material (back) is "only move" but obvious
-                and not chess.Board(p.fen_before).is_check()  # so is getting out of check
-                and win_before < t.great_max_win
-                and win_before - win_percent(p.second_cp, p.second_mate) >= t.great_pp):
-            severity = "Great"       # the only good move: everything else loses a lot
-            special = "the only good move: the next best would have cost " \
-                      f"{win_before - win_percent(p.second_cp, p.second_mate):.0f} points of win chance"
-
-    # --- missed opportunity (independent of severity) ---
-    missed, reason = False, ""
-    had_mate = p.mate_before is not None and p.mate_before > 0
-    kept_mate = p.delivered_mate or (p.mate_after is not None and p.mate_after > 0)
-    if had_mate and not kept_mate:
-        missed, reason = True, f"forced mate in {p.mate_before} was available"
-    elif not had_mate and p.mate_after is None and p.cp_after is not None and p.cp_before is not None:
-        # Evals are capped at +-10.00 (as in the win% mapping): beyond that
-        # the game is decided and a "better" move is not an opportunity.
-        clamp = lambda v: max(-1000, min(1000, v))
-        gap = clamp(p.cp_before) - clamp(p.cp_after)
-        if gap >= t.missed_opportunity_cp and p.cp_after >= t.missed_still_ok_cp:
-            missed = True
-            reason = f"{p.best_san} was {gap / 100:.1f} pawns better ({p.cp_before / 100:+.2f} vs {p.cp_after / 100:+.2f} for you)"
-
-    # --- standing: who was better before the move ---
-    if best_val >= t.winning_cp:
-        standing = "Winning"
-    elif best_val <= -t.winning_cp:
-        standing = "Losing"
-    else:
-        standing = "Balanced"
-
-    # --- phase: who had a concrete threat ---
-    opp_why = ("you were in check" if p.opp_threat_san == "check" else f"opponent threatened {p.opp_threat_san}") if p.opp_threat_san else "opponent had a threat"
-    my_why = f"your best move {p.best_san} carries a threat"
-    if p.delivered_mate:
-        phase, phase_why = "Attack", "checkmate"
-    elif p.opp_threat is None and p.my_threat is None:
-        phase, phase_why = "Neutral", "threat probes not run"
-    elif p.opp_threat and not p.my_threat:
-        phase, phase_why = "Defense", opp_why
-    elif p.my_threat and not p.opp_threat:
-        phase, phase_why = "Attack", my_why
-    elif p.opp_threat and p.my_threat:
-        phase = "Defense" if standing == "Losing" else "Attack"
-        phase_why = f"both sides had threats: {opp_why}; {my_why}"
-    else:
-        phase, phase_why = "Neutral", "no concrete threat either way"
-
-    # --- type ---
-    if p.delivered_mate:
-        move_type = "Tactical"
-    elif game_phase == "Endgame" or (not game_phase and p.material_before <= t.endgame_material):
-        move_type = "Endgame"
-    elif game_phase == "Opening" or (not game_phase and ((book_used and p.in_book and p.ply <= 2 * t.opening_ply)
-                                                         or (not book_used and p.ply <= t.opening_ply))):
-        move_type = "Opening"
-    elif severity in ("Inaccuracy", "Mistake", "Blunder"):
-        move_type = "Tactical" if (p.tactical_refutation or cp_loss >= t.tactical_swing_cp) else "Positional"
-    elif missed:
-        move_type = "Tactical" if (p.tactical_best_line or cp_loss >= t.tactical_swing_cp) else "Positional"
-    else:
-        move_type = "Tactical" if p.tactical_best_line else "Positional"
+    severity = _severity(pp_loss, played_best, p.delivered_mate, t)
+    severity, special = _special_label(p, t, severity, win_before, win_after)
+    missed, reason = _missed_opportunity(p, t)
+    standing = _standing(best_val, t)
+    phase, phase_why = _threat_phase(p, standing)
+    move_type = _move_type(p, t, book_used, game_phase, severity, missed, cp_loss)
 
     return MoveReview(
         ply=p.ply, move_number=p.move_number, color=p.color,
@@ -986,9 +744,98 @@ def classify_ply(p: PlyData, t: Thresholds, book_used: bool, game_phase: str = "
     )
 
 
+def _severity(pp_loss: float, played_best: bool, delivered_mate: bool, t: Thresholds) -> str:
+    if delivered_mate or played_best or pp_loss < 1.0:
+        return "Best"
+    if pp_loss < t.inaccuracy_pp:
+        return "Good"
+    if pp_loss < t.mistake_pp:
+        return "Inaccuracy"
+    if pp_loss < t.blunder_pp:
+        return "Mistake"
+    return "Blunder"
+
+
+def _special_label(p: PlyData, t: Thresholds, severity: str,
+                   win_before: float, win_after: float) -> tuple[str, str]:
+    if (severity in ("Best", "Good") and p.ply <= 2 * t.opening_ply and not p.delivered_mate
+            and (p.book_move or _named_opening(p.fen_after))):
+        return "Book", ""
+    if severity != "Best" or p.played_uci != p.best_uci or p.delivered_mate:
+        return severity, ""
+    from sacrifice import sacrifice
+    sac, avoidable = sacrifice(p.fen_before, p.played_uci) if not p.recapture else (0, 0)
+    if (sac >= t.brilliant_sac and avoidable >= t.brilliant_sac
+            and win_before < t.brilliant_max_win and win_after >= 45.0):
+        return "Brilliant", (f"a sound sacrifice: after the captures you are {sac} point{'s' if sac != 1 else ''} "
+                             "of material down, and other moves would have kept it")
+    if ((p.n_legal or 0) > 2 and (p.second_cp is not None or p.second_mate is not None)
+            and "x" not in p.played_san
+            and not chess.Board(p.fen_before).is_check()
+            and win_before < t.great_max_win):
+        cost = win_before - win_percent(p.second_cp, p.second_mate)
+        if cost >= t.great_pp:
+            return "Great", f"the only good move: the next best would have cost {cost:.0f} points of win chance"
+    return severity, ""
+
+
+def _missed_opportunity(p: PlyData, t: Thresholds) -> tuple[bool, str]:
+    had_mate = p.mate_before is not None and p.mate_before > 0
+    kept_mate = p.delivered_mate or (p.mate_after is not None and p.mate_after > 0)
+    if had_mate and not kept_mate:
+        return True, f"forced mate in {p.mate_before} was available"
+    if not had_mate and p.mate_after is None and p.cp_after is not None and p.cp_before is not None:
+        gap = mover_cp(p.cp_before, None) - mover_cp(p.cp_after, None)
+        if gap >= t.missed_opportunity_cp and p.cp_after >= t.missed_still_ok_cp:
+            return True, f"{p.best_san} was {gap / 100:.1f} pawns better ({p.cp_before / 100:+.2f} vs {p.cp_after / 100:+.2f} for you)"
+    return False, ""
+
+
+def _standing(best_val: int, t: Thresholds) -> str:
+    if best_val >= t.winning_cp:
+        return "Winning"
+    if best_val <= -t.winning_cp:
+        return "Losing"
+    return "Balanced"
+
+
+def _threat_phase(p: PlyData, standing: str) -> tuple[str, str]:
+    if p.opp_threat_san:
+        opp_why = "you were in check" if p.opp_threat_san == "check" else f"opponent threatened {p.opp_threat_san}"
+    else:
+        opp_why = "opponent had a threat"
+    my_why = f"your best move {p.best_san} carries a threat"
+    if p.delivered_mate:
+        return "Attack", "checkmate"
+    if p.opp_threat is None and p.my_threat is None:
+        return "Neutral", "threat probes not run"
+    if p.opp_threat and not p.my_threat:
+        return "Defense", opp_why
+    if p.my_threat and not p.opp_threat:
+        return "Attack", my_why
+    if p.opp_threat and p.my_threat:
+        return ("Defense" if standing == "Losing" else "Attack"), f"both sides had threats: {opp_why}; {my_why}"
+    return "Neutral", "no concrete threat either way"
+
+
+def _move_type(p: PlyData, t: Thresholds, book_used: bool, game_phase: str,
+               severity: str, missed: bool, cp_loss: int) -> str:
+    if p.delivered_mate:
+        return "Tactical"
+    if game_phase == "Endgame" or (not game_phase and p.material_before <= t.endgame_material):
+        return "Endgame"
+    if game_phase == "Opening" or (not game_phase and ((book_used and p.in_book and p.ply <= 2 * t.opening_ply)
+                                                       or (not book_used and p.ply <= t.opening_ply))):
+        return "Opening"
+    big_swing = cp_loss >= t.tactical_swing_cp
+    if severity in ("Inaccuracy", "Mistake", "Blunder"):
+        return "Tactical" if (p.tactical_refutation or big_swing) else "Positional"
+    if missed:
+        return "Tactical" if (p.tactical_best_line or big_swing) else "Positional"
+    return "Tactical" if p.tactical_best_line else "Positional"
+
+
 def classify_review(review: GameReview, thresholds: Thresholds) -> GameReview:
-    """(Re)classifies both sides' moves in place. Pure - no engine.
-    review.moves = the reviewed player's, review.opp_moves = the opponent's."""
     review.moves, review.opp_moves = [], []
     prev = None
     phases = game_phases([p.fen_before for p in review.raw])
@@ -1002,24 +849,20 @@ def classify_review(review: GameReview, thresholds: Thresholds) -> GameReview:
 
 
 def _turns_the_game(p: PlyData, m: MoveReview, prev: MoveReview) -> None:
-    """Great, second case (chess.com: "critical to the outcome"): the best
-    move right after the opponent's mistake that takes the game from losing to
-    equal, or from equal to winning - and the next best move would keep less
-    than half of that swing, so it had to be found."""
     if m.severity != "Best" or p.played_uci != p.best_uci or p.delivered_mate:
         return
     if prev.severity not in ("Mistake", "Blunder") or (p.n_legal or 0) <= 2 or p.recapture:
         return
     if p.second_cp is None and p.second_mate is None:
         return
-    before = 100.0 - prev.win_before     # our chances before their mistake
+    before = 100.0 - prev.win_before
     after = m.win_after
     crosses = (before < 35 and after >= 45) or (before < 65 and after >= 80)
     if not crosses:
         return
     second = win_percent(p.second_cp, p.second_mate)
     if second - before >= 0.5 * (after - before):
-        return                           # other moves cash in too: not critical
+        return
     m.severity = "Great"
     swing = "from losing to equal" if before < 35 and after < 80 else (
         "from losing to winning" if before < 35 else "from equal to winning")
@@ -1031,7 +874,7 @@ def _turns_the_game(p: PlyData, m: MoveReview, prev: MoveReview) -> None:
 _OPENINGS: Optional[dict] = None
 
 
-def _openings_path() -> str:
+def openings_path() -> str:
     import sys
     for base in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__))):
         p = os.path.join(base, "data", "openings.tsv")
@@ -1040,13 +883,12 @@ def _openings_path() -> str:
     return ""
 
 
+# Lichess opening list, CC0.
 def openings() -> dict:
-    """EPD -> (ECO, name) for every position on a named opening line (Lichess
-    list, CC0); the value is None for positions on the way to a named line."""
     global _OPENINGS
     if _OPENINGS is None:
         _OPENINGS = {}
-        path = _openings_path()
+        path = openings_path()
         if path:
             with open(path, encoding="utf-8") as f:
                 for line in f:
@@ -1058,27 +900,22 @@ def openings() -> dict:
     return _OPENINGS
 
 
-def _epd(fen: str) -> str:
+def epd(fen: str) -> str:
     return " ".join(fen.split(" ")[:4])
 
 
 def _named_opening(fen: str) -> bool:
-    return _epd(fen) in openings()
+    return epd(fen) in openings()
 
 
 def opening_name(review: GameReview) -> Optional[tuple[str, str]]:
-    """Deepest named opening position reached in the game: (ECO, name)."""
     best = None
     for p in review.raw[:40]:
-        hit = openings().get(_epd(p.fen_after))  # None for in-between theory positions
+        hit = openings().get(epd(p.fen_after))
         if hit:
             best = hit
     return best
 
-
-# ---------------------------------------------------------------------------
-# Summary helpers (used by both the Streamlit UI and the LLM report layer)
-# ---------------------------------------------------------------------------
 
 def summarize(review: GameReview, opponent: bool = False) -> dict:
     from collections import Counter
@@ -1105,7 +942,6 @@ def summarize(review: GameReview, opponent: bool = False) -> dict:
         "maia_avg_prob_played": (
             sum(m.maia_prob_played for m in maia_scored) / len(maia_scored) if maia_scored else None
         ),
-        # cross-tabs the coaching layer cares about
         "errors_by_standing": dict(Counter(m.standing for m in ms if m.severity in ("Mistake", "Blunder"))),
         "errors_by_phase": dict(Counter(m.phase for m in ms if m.severity in ("Mistake", "Blunder"))),
         "errors_by_type": dict(Counter(m.move_type for m in ms if m.severity in ("Mistake", "Blunder"))),

@@ -1,12 +1,3 @@
-"""
-Repeat-opponent prep (V8): people you have played more than once.
-
-profile(name): your record against them (by colour), what they open with
-against you and how you scored, the openings that worked for you, accuracy
-on both sides in your analysed games, their rating over time, and a few
-plain-words tips built from those numbers.
-"""
-
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -18,10 +9,6 @@ MIN_GAMES = 2
 
 def _games() -> list[dict]:
     return [g for g in store.list_games(record_only=True) if g.get("me") and g.get("opponent")]
-
-
-def _score(g: dict) -> float:
-    return 1.0 if g["outcome"] == "win" else 0.5 if g["outcome"] == "draw" else 0.0
 
 
 def _family(op: str) -> str:
@@ -37,7 +24,7 @@ def list_opponents(limit: int = 30) -> list[dict]:
         if len(gs) < MIN_GAMES:
             continue
         gs.sort(key=lambda g: g.get("played_at") or "")
-        out.append({"name": gs[-1]["opponent"], "games": len(gs), "score": round(100 * sum(_score(g) for g in gs) / len(gs)),
+        out.append({"name": gs[-1]["opponent"], "games": len(gs), "score": round(100 * sum(store.score_of(g["outcome"], 0.0) for g in gs) / len(gs)),
                     "w": sum(g["outcome"] == "win" for g in gs), "d": sum(g["outcome"] == "draw" for g in gs),
                     "l": sum(g["outcome"] == "loss" for g in gs), "last": (gs[-1].get("played_at") or "")[:10],
                     "elo": gs[-1].get("opp_elo")})
@@ -50,10 +37,9 @@ def profile(name: str) -> dict:
     if not gs:
         raise KeyError(name)
     res = lambda xs: {"games": len(xs), "w": sum(g["outcome"] == "win" for g in xs), "d": sum(g["outcome"] == "draw" for g in xs),
-                      "l": sum(g["outcome"] == "loss" for g in xs), "score": round(100 * sum(_score(g) for g in xs) / len(xs)) if xs else None}
+                      "l": sum(g["outcome"] == "loss" for g in xs), "score": round(100 * sum(store.score_of(g["outcome"], 0.0) for g in xs) / len(xs)) if xs else None}
     as_white = [g for g in gs if g["me"] == "White"]
     as_black = [g for g in gs if g["me"] == "Black"]
-    # what they open with: their first move from the PGN, and the opening family
     firsts = {}
     with store.db() as con:
         q = ",".join("?" * len(gs))
@@ -73,7 +59,7 @@ def profile(name: str) -> dict:
                 fams[_family(g.get("opening")) or "?"].append(g)
             rows.append({"move": mv, **res(v), "openings": sorted(({"opening": k, **res(x)} for k, x in fams.items()), key=lambda r: -r["games"])[:4]})
         return sorted(rows, key=lambda r: -r["games"])[:5]
-    their_white = openings(as_black, "White")     # you were Black: they had White
+    their_white = openings(as_black, "White")
     their_black = openings(as_white, "Black")
     fam: dict = defaultdict(list)
     for g in gs:
@@ -115,4 +101,4 @@ def profile(name: str) -> dict:
 
 def _first_moves(pgn: str) -> list[str]:
     import repertoire
-    return repertoire._movetext(pgn)[:2]
+    return repertoire.movetext(pgn)[:2]

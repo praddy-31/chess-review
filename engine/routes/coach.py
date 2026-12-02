@@ -1,7 +1,3 @@
-"""
-The coach, backups and the first-run welcome.
-"""
-
 from __future__ import annotations
 
 import time

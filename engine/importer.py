@@ -1,9 +1,3 @@
-"""
-Getting games into the Library from a paste: PGN text (one or many games),
-a bare move list, or one or more chess.com / Lichess game links (one per line).
-Network is used only to fetch linked games.
-"""
-
 from __future__ import annotations
 
 import chess.pgn
@@ -20,7 +14,6 @@ def _is_link(line: str) -> bool:
 
 
 def import_text(text: str) -> dict:
-    """Returns {added: [ids], existing: [ids], errors: [str]}."""
     settings = store.get_settings()
     text = (text or "").strip()
     if not text:
@@ -36,17 +29,18 @@ def import_text(text: str) -> dict:
                 errors.append(f"{l}: {_clean(e)}")
     else:
         chunks.append(text)
+    games = []
     for chunk in chunks:
         try:
-            games = parse_games(chunk)
+            games += parse_games(chunk)
         except Exception as e:
             errors.append(_clean(e))
-            continue
+    with store.db() as con:
         for g in games:
             if not list(g.mainline_moves()):
                 errors.append("A game with no moves was skipped.")
                 continue
-            gid, new = store.add_game(g, settings)
+            gid, new = store.add_game(g, settings, con)
             (added if new else existing).append(gid)
     return {"added": added, "existing": existing, "errors": errors}
 

@@ -1,18 +1,3 @@
-"""
-Phases of a game and how you play each one (V10).
-
-Phases come from Lichess's divider (`divider.py`), the same split the Review,
-the move types and the Endgame skill use.
-
-From your analysed games:
-
-  trends()   your accuracy and the win-chance points you lose per move in each
-             phase, month by month, and this period against the one before
-  heatmap()  where your mistakes and blunders land (the moved piece's square),
-             and where you lose pieces (the square of your piece the opponent
-             takes on the very next move), both seen from your side of the board
-"""
-
 from __future__ import annotations
 
 from collections import defaultdict
@@ -22,16 +7,15 @@ from typing import Optional
 import chess
 
 import store
-from divider import PHASES, divide, phase_at  # noqa: F401  (divide, phase_at: also used by the self-test)
+from divider import PHASES, divide, phase_at  # noqa: F401
 
 ERRORS = ("Mistake", "Blunder")
-EXAMPLES = 6        # games listed under a heatmap square
+EXAMPLES = 6
 
-_cache: dict = {}   # game id -> (analysed_at, {ply: phase})
+_cache: dict = {}
 
 
 def phases_of(gid: str, analysed_at, raw) -> dict:
-    """{ply: phase} for every ply of an analysed game (the position before each move decides)."""
     hit = _cache.get(gid)
     if hit and hit[0] == analysed_at:
         return hit[1]
@@ -57,11 +41,10 @@ def _entries(tc: str = "") -> list[dict]:
 
 
 def _per_game(e: dict) -> dict:
-    """{phase: (sum of accuracy, moves, points lost)} for your moves in one game."""
     acc = defaultdict(lambda: [0.0, 0, 0.0])
     for m in e["rv"].moves:
         if m.severity == "Book":
-            continue            # book moves aren't decisions; they'd flatter the opening
+            continue
         a = acc[e["ph"].get(m.ply, "Middlegame")]
         a[0] += m.accuracy; a[1] += 1; a[2] += m.pp_loss
     return acc
@@ -78,11 +61,10 @@ def _summary(es: list[dict]) -> dict:
     return out
 
 
-def trends(tc: str = "", days: int = 90, months: int = 12) -> dict:
-    es = _entries(tc)
+def trends(es: list[dict], days: int = 90, months: int = 12) -> dict:
     now = datetime.now()
     cut, cut0 = now - timedelta(days=days), now - timedelta(days=2 * days)
-    k = now.year * 12 + now.month - 1 - (months - 1)       # the first of `months` calendar months, this one last
+    k = now.year * 12 + now.month - 1 - (months - 1)
     first = datetime(k // 12, k % 12 + 1, 1)
     by_month = defaultdict(list)
     for e in es:
@@ -97,16 +79,11 @@ def trends(tc: str = "", days: int = 90, months: int = 12) -> dict:
     cur = _summary([e for e in es if e["t"] >= cut])
     prev = _summary([e for e in es if cut0 <= e["t"] < cut])
     reached = sum(1 for e in es if e["t"] >= cut and "Endgame" in e["ph"].values())
-    return {"tc": tc, "days": days, "series": series, "current": cur, "previous": prev,
+    return {"days": days, "series": series, "current": cur, "previous": prev,
             "games": sum(1 for e in es if e["t"] >= cut), "reached_endgame": reached}
 
 
-def heatmap(tc: str = "", days: int = 0) -> dict:
-    """64 counts each (a1 = 0 … h8 = 63, from your side: Black's games are mirrored)."""
-    es = _entries(tc)
-    if days:
-        cut = datetime.now() - timedelta(days=days)
-        es = [e for e in es if e["t"] >= cut]
+def heatmap(es: list[dict]) -> dict:
     land, lost = [0] * 64, [0] * 64
     ex_land, ex_lost = defaultdict(list), defaultdict(list)
     for e in es:
@@ -136,3 +113,8 @@ def heatmap(tc: str = "", days: int = 0) -> dict:
     return {"games": len(es), "errors": sum(land), "land": land, "lost": lost,
             "examples_land": {str(k): newest(v) for k, v in ex_land.items()},
             "examples_lost": {str(k): newest(v) for k, v in ex_lost.items()}}
+
+
+def build(tc: str = "", days: int = 90) -> dict:
+    es = _entries(tc)
+    return {"tc": tc, **trends(es, days), "heat": heatmap(es)}

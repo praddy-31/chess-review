@@ -1,17 +1,3 @@
-"""
-The app's local engine process. The native shell starts it, reads the first
-line it prints ("LISTENING <port> <token>") and opens a window on
-http://127.0.0.1:<port>/#<token>.
-
-  - Listens on 127.0.0.1 only, on a free port chosen at start.
-  - Static files (the UI) are public; every /api/ call needs the per-launch
-    token in an X-Token header, so other local programs can't drive it.
-  - With --parent-pipe it exits as soon as its stdin closes, i.e. when the app
-    that started it quits or crashes - no orphaned engine processes.
-
-Run by hand for development:  python3 server.py --port 8520 --token dev
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -39,13 +25,13 @@ import repertoire  # noqa: E402
 import store      # noqa: E402
 import study      # noqa: E402
 import system     # noqa: E402
-# each module registers its /api/ routes on import
 import routes.library, routes.review, routes.openings, routes.insights, routes.training, routes.coach  # noqa: E402,F401
 
 
 def web_dir() -> str:
+    frozen = getattr(sys, "_MEIPASS", None)
     for c in (os.environ.get("CHESS_REVIEW_WEB"),
-              os.path.join(getattr(sys, "_MEIPASS", ""), "web"),
+              frozen and os.path.join(frozen, "web"),
               os.path.join(HERE, "..", "web"),
               os.path.join(HERE, "web")):
         if c and os.path.isfile(os.path.join(c, "index.html")):
@@ -53,11 +39,14 @@ def web_dir() -> str:
     raise SystemExit("web/ folder not found")
 
 
+MAX_BODY = 50_000_000
+
+
 class Handler(BaseHTTPRequestHandler):
     token = ""
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):  # quiet; errors still go to stderr via traceback
+    def log_message(self, fmt, *args):
         pass
 
     def _send(self, status: int, data: bytes, ctype: str, extra: dict | None = None):
@@ -76,14 +65,25 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, obj):
         self._send(status, json.dumps(obj).encode(), "application/json")
 
+    def _refuse(self, status: int, error: str):
+        self._send(status, json.dumps({"error": error}).encode(), "application/json", {"Connection": "close"})
+
     def _handle(self, method: str):
+        port = self.server.server_address[1]
+        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            return self._refuse(403, "bad host")
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/"):
-            if not secrets.compare_digest(self.headers.get("X-Token", ""), self.token):
+            if not secrets.compare_digest(self.headers.get("X-Token", "").encode(), self.token.encode()):
                 return self._json(403, {"error": "bad token"})
             body = None
-            n = int(self.headers.get("Content-Length") or 0)
+            length = (self.headers.get("Content-Length") or "0").strip()
+            if not (length.isascii() and length.isdigit() and len(length) <= 18):
+                return self._refuse(400, "bad Content-Length")
+            n = int(length)
+            if n > MAX_BODY:
+                return self._refuse(413, "request too large")
             if n:
                 try:
                     body = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -101,7 +101,7 @@ class Handler(BaseHTTPRequestHandler):
                     except ApiError as e:
                         return self._json(e.status, {"error": str(e)})
                     except (BrokenPipeError, ConnectionResetError):
-                        return  # the page went away mid-request (navigation); nothing to answer
+                        return
                     except Exception as e:
                         traceback.print_exc()
                         return self._json(500, {"error": f"{e.__class__.__name__}: {e}"})
@@ -144,7 +144,7 @@ def _watch_parent():
             pass
     except Exception:
         pass
-    _quiet(play.close_all)     # V10: lc0 of a game in progress
+    _quiet(play.close_all)
     os._exit(0)
 
 
@@ -161,21 +161,19 @@ def main():
     ap.add_argument("--token", default="")
     ap.add_argument("--parent-pipe", action="store_true", help="exit when stdin closes")
     a = ap.parse_args()
-    for d in system.engine_dirs():  # apps started from Finder or a desktop menu get a minimal PATH
+    for d in system.engine_dirs():
         if d not in os.environ.get("PATH", ""):
             os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + d
-    backup.apply_pending()           # a restore you chose in Settings happens now, before anything opens the database
-    store.connect().close()
-    store.refresh_grading()          # new grading rules: refresh the Library's cached counts
-    store.compress_old_reviews()     # reviews are stored compressed since V5
+    backup.apply_pending()
+    store.refresh_grading()
+    store.compress_old_reviews()
     with store.db() as con:
-        study.ensure_schema(con)
         need_lines = (con.execute("SELECT COUNT(*) FROM rep_lines").fetchone()[0] == 0
                       and con.execute("SELECT COUNT(*) FROM repertoire").fetchone()[0] > 0)
-    if need_lines:                   # first start with line-by-line study: lines from the existing repertoire
+    if need_lines:
         study.sync_all()
-    repertoire.INDEXER.start()       # the opening tree of new games, in the background
-    backup.auto_in_background()      # a weekly backup
+    repertoire.INDEXER.start()
+    backup.auto_in_background()
     threading.Thread(target=lambda: _quiet(patterns.build), daemon=True, name="patterns").start()
     api.ANALYSER = engines.Analyser()
     Handler.token = a.token or secrets.token_urlsafe(24)
@@ -183,7 +181,9 @@ def main():
     srv.daemon_threads = True
     port = srv.server_address[1]
     try:
-        with open(os.path.join(store.data_dir(), "server.json"), "w") as f:
+        info = os.path.join(store.data_dir(), "server.json")
+        with open(info, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+            os.chmod(info, 0o600)
             json.dump({"port": port, "token": Handler.token, "pid": os.getpid(), "started": time.time()}, f)
     except OSError:
         pass

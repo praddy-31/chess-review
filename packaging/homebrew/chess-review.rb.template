@@ -1,0 +1,35 @@
+cask "chess-review" do
+  version "{{VERSION}}"
+  sha256 "{{SHA256}}"
+
+  url "https://github.com/praddy-31/chess-review/releases/download/v#{version}/Chess-Review-#{version}-arm64.dmg"
+  name "Chess Review"
+  desc "Reviews your chess.com and Lichess games locally with Stockfish and trains your mistakes"
+  homepage "https://github.com/praddy-31/chess-review"
+
+  depends_on macos: :big_sur
+  depends_on arch: :arm64
+  depends_on formula: "stockfish"
+
+  app "Chess Review.app"
+
+  # Only runs with `brew uninstall --zap`. The data folder holds your games, reviews,
+  # puzzles, repertoire and backups, so --zap removes those too.
+  zap trash: [
+    "~/Library/Application Support/Chess Review",
+    "~/Library/Caches/io.github.praddy-31.chess-review",
+    "~/Library/Preferences/io.github.praddy-31.chess-review.plist",
+    "~/Library/WebKit/io.github.praddy-31.chess-review",
+  ]
+
+  caveats <<~EOS
+    Chess Review is ad-hoc signed, not notarised by Apple (it has no paid developer
+    account). The first time you open it, macOS may refuse; allow it in
+      System Settings > Privacy & Security > Open Anyway
+    Or remove the download quarantine yourself:
+      xattr -dr com.apple.quarantine "/Applications/Chess Review.app"
+
+    Stockfish comes with this cask. Maia (human-like play) is optional: see
+    Setup in the app.
+  EOS
+end

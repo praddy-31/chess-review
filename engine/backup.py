@@ -1,30 +1,22 @@
-"""
-Backups of the app's database (V7).
-
-  - automatic: when the app starts and the newest backup is a week old
-  - "Back up now" in Settings
-  - each backup is one gzip-compressed SQLite file in <data folder>/backups,
-    made with SQLite's online backup (safe while the app runs)
-  - the newest 10 are kept
-  - restoring checks the file, keeps a copy of today's database, and swaps
-    the files the next time the app starts (nothing is open then)
-"""
-
 from __future__ import annotations
 
 import gzip
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import zlib
 from typing import Optional
 
 import store
 import system
 
 KEEP = 10
+KEEP_BEFORE = 3
 AUTO_DAYS = 7
 PENDING = "restore-pending.sqlite"
 
@@ -36,11 +28,30 @@ def folder() -> str:
 
 
 def _name(kind: str) -> str:
-    return time.strftime("chess-%Y-%m-%d-%H%M%S", time.localtime()) + ("-auto" if kind == "auto" else "") + ".sqlite.gz"
+    stem = time.strftime("chess-%Y-%m-%d-%H%M%S", time.localtime()) + ("-auto" if kind == "auto" else "")
+    return _free(os.path.join(folder(), stem), ".sqlite.gz")
+
+
+def _gzip_to(src, out: str) -> None:
+    tmp = out + ".part"
+    try:
+        with gzip.open(tmp, "wb", compresslevel=6) as g:
+            shutil.copyfileobj(src, g)
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _free(stem: str, ext: str) -> str:
+    path, i = stem + ext, 1
+    while os.path.exists(path):
+        i += 1
+        path = f"{stem}-{i}{ext}"
+    return path
 
 
 def make(kind: str = "manual") -> dict:
-    """Writes a backup now; returns its entry."""
     d = folder()
     fd, tmp = tempfile.mkstemp(suffix=".sqlite", dir=d)
     os.close(fd)
@@ -52,9 +63,9 @@ def make(kind: str = "manual") -> dict:
         finally:
             dst.close()
             src.close()
-        out = os.path.join(d, _name(kind))
-        with open(tmp, "rb") as f, gzip.open(out, "wb", compresslevel=6) as g:
-            shutil.copyfileobj(f, g)
+        out = _name(kind)
+        with open(tmp, "rb") as f:
+            _gzip_to(f, out)
     finally:
         try:
             os.remove(tmp)
@@ -79,7 +90,9 @@ def list_backups() -> list[dict]:
 
 def prune(keep: int = KEEP) -> int:
     gone = 0
-    for e in list_backups()[keep:]:
+    bs = list_backups()
+    before = [e for e in bs if "-before-restore" in e["name"]]
+    for e in [e for e in bs if e not in before][keep:] + before[KEEP_BEFORE:]:
         try:
             os.remove(os.path.join(folder(), e["name"]))
             gone += 1
@@ -89,7 +102,6 @@ def prune(keep: int = KEEP) -> int:
 
 
 def auto_if_due() -> Optional[dict]:
-    """Makes an automatic backup when the newest one is a week old (or there is none)."""
     bs = list_backups()
     if bs and time.time() - bs[0]["at"] < AUTO_DAYS * 86400:
         return None
@@ -116,23 +128,38 @@ def _safe(name: str) -> str:
     return p
 
 
+def check(path: str) -> int:
+    try:
+        con = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True)
+        try:
+            ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            n = con.execute("SELECT COUNT(*) FROM games").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.DatabaseError:
+        ok = False
+    if not ok:
+        raise ValueError("that backup is damaged")
+    if not n:
+        raise ValueError("that backup has no games")
+    return n
+
+
 def stage_restore(name: str) -> dict:
-    """Checks a backup and stages it; the swap happens when the app next starts."""
     p = _safe(name)
     dest = os.path.join(store.data_dir(), PENDING)
-    with gzip.open(p, "rb") as g, open(dest, "wb") as f:
-        shutil.copyfileobj(g, f)
-    con = sqlite3.connect(dest)
+    tmp = dest + ".part"
     try:
-        ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        n = con.execute("SELECT COUNT(*) FROM games").fetchone()[0]
-    except sqlite3.DatabaseError:
-        ok, n = False, 0
+        try:
+            with gzip.open(p, "rb") as g, open(tmp, "wb") as f:
+                shutil.copyfileobj(g, f)
+        except (EOFError, zlib.error, gzip.BadGzipFile):
+            raise ValueError("that backup is damaged")
+        n = check(tmp)
+        os.replace(tmp, dest)
     finally:
-        con.close()
-    if not ok:
-        os.remove(dest)
-        raise ValueError("that backup is damaged")
+        if os.path.exists(tmp):
+            os.remove(tmp)
     return {"staged": name, "games": n}
 
 
@@ -149,16 +176,21 @@ def pending() -> bool:
 
 
 def apply_pending() -> Optional[str]:
-    """At start-up, before anything opens the database: swap in a staged backup.
-    Today's database is kept as a backup first, so a restore can be undone."""
     p = os.path.join(store.data_dir(), PENDING)
     if not os.path.exists(p):
         return None
+    try:
+        check(p)
+    except ValueError:
+        bad = _free(os.path.join(store.data_dir(), time.strftime("restore-rejected-%Y-%m-%d-%H%M%S", time.localtime())), ".sqlite")
+        os.replace(p, bad)
+        print(f"restore refused: the staged backup is damaged; kept as {os.path.basename(bad)}", file=sys.stderr)
+        return None
     db = store.db_path()
     if os.path.exists(db):
-        keep = os.path.join(folder(), time.strftime("chess-%Y-%m-%d-%H%M%S-before-restore.sqlite.gz", time.localtime()))
-        with open(db, "rb") as f, gzip.open(keep, "wb", compresslevel=6) as g:
-            shutil.copyfileobj(f, g)
+        keep = _free(os.path.join(folder(), time.strftime("chess-%Y-%m-%d-%H%M%S-before-restore", time.localtime())), ".sqlite.gz")
+        with open(db, "rb") as f:
+            _gzip_to(f, keep)
     for ext in ("-wal", "-shm"):
         try:
             os.remove(db + ext)
@@ -169,5 +201,4 @@ def apply_pending() -> Optional[str]:
 
 
 def reveal() -> bool:
-    """Shows the backups folder in Finder / Explorer / the file manager."""
     return system.reveal(folder())

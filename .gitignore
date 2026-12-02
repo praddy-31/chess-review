@@ -16,3 +16,6 @@ shots/
 
 # files the owner will delete (moved aside, not removed)
 to_delete/
+
+# Release builds (DMG, sha256, rendered cask)
+dist/

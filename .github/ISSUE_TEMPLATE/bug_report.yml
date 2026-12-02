@@ -35,7 +35,7 @@ body:
     id: log
     attributes:
       label: The end of engine.log
-      description: "In the data folder (the README's \"Your data\" lists it per system). Check it for anything you'd rather not share first."
+      description: "In the data folder (docs/GUIDE.md \"Your data\" lists it per system). Check it for anything you'd rather not share first."
       render: text
   - type: input
     id: engines

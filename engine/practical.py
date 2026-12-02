@@ -1,14 +1,3 @@
-"""
-Practical move (V8): the move players at your level are most likely to find
-that is still nearly as good as the engine's best.
-
-Maia (lc0) at your rating ranks the moves humans play; Stockfish checks the
-likely ones (up to 6 with 4%+ probability, plus its own best). The practical
-move is the most likely one within 5 points of win chance of the best. When
-that is the engine's move anyway, there's nothing extra to show.
-Needs Maia installed; results are cached per position.
-"""
-
 from __future__ import annotations
 
 import threading
@@ -53,7 +42,7 @@ def practical(fen: str) -> Optional[dict]:
         m.quit()
     legal = {mv.uci() for mv in board.legal_moves}
     likely = [u for u, p in sorted(pol.items(), key=lambda t: -t[1]) if u in legal and p >= 0.04][:6]
-    path = engines._which("stockfish", s.get("stockfish_path", ""))
+    path = engines.find("stockfish", s.get("stockfish_path", ""))
     if not path or not likely:
         return None
     eng = chess.engine.SimpleEngine.popen_uci(path)

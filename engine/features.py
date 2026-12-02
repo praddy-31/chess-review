@@ -1,17 +1,3 @@
-"""
-Position features for the coach (V7 polish): what a position is like, in
-chess terms, not just the engine's number.
-
-features(board, side) describes the position from `side`'s point of view:
-material and imbalances, king safety, pawn structure, loose pieces,
-development, open files, mobility and centre. compare(a, b, side) lists what
-differs between two positions (after your move vs after the best move), most
-important first. plan(board, pv, side) turns an engine line into a plan:
-which pieces go where, pawn breaks, trades, checks.
-
-All of it is rule-based (python-chess); nothing is guessed.
-"""
-
 from __future__ import annotations
 
 from typing import Optional
@@ -79,7 +65,7 @@ def _king_safety(board: chess.Board, side: bool) -> dict:
     home_rank = 0 if side == chess.WHITE else 7
     castled = rank == home_rank and file in (0, 1, 2, 6, 7)
     in_centre = file in (3, 4, 5) and _phase(board) != "endgame"
-    escapes = 0                      # squares off the back rank the king could step to (luft)
+    escapes = 0
     for s in chess.SQUARES:
         if chess.square_distance(s, k) == 1 and chess.square_rank(s) != rank:
             q = board.piece_at(s)
@@ -113,7 +99,6 @@ def _pawns(board: chess.Board, side: bool) -> dict:
 
 
 def _loose(board: chess.Board, side: bool) -> list[dict]:
-    """Your pieces (not pawns or king) that are attacked and not defended, or attacked by something cheaper."""
     out = []
     for s, p in board.piece_map().items():
         if p.color != side or p.piece_type in (chess.KING, chess.PAWN):
@@ -176,7 +161,6 @@ def features(board: chess.Board, side: bool) -> dict:
 
 
 def describe(f: dict) -> list[str]:
-    """A few sentences on what stands out in a position (from your side)."""
     out = []
     m = f["material"]
     if m["diff"]:
@@ -231,7 +215,6 @@ def describe(f: dict) -> list[str]:
 
 
 def compare(after_cand: dict, after_best: dict, cand: str, best: str) -> list[str]:
-    """What your move changes compared with the best move, most important first."""
     a, b = after_cand, after_best
     out = []
     d = a["material"]["diff"] - b["material"]["diff"]
@@ -275,9 +258,8 @@ def compare(after_cand: dict, after_best: dict, cand: str, best: str) -> list[st
 
 
 def plan(board: chess.Board, pv: list, side: bool, plies: int = 10) -> list[str]:
-    """An engine line as a plan for `side`: piece routes, pawn breaks, trades, checks."""
     b = board.copy()
-    routes: dict = {}        # square a piece started on -> [squares]
+    routes: dict = {}
     order = []
     trades, checks, breaks, castles = [], 0, [], None
     for k, mv in enumerate(pv[:plies]):

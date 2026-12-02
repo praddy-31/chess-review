@@ -1,11 +1,3 @@
-"""
-Finding the user-installed engines, and the analysis queue.
-
-Nothing heavy is bundled: Stockfish and lc0 come from Homebrew, Maia weights
-and the opening book are downloaded once into the app's data folder (the
-Setup page shows the exact commands). Settings can point at other paths.
-"""
-
 from __future__ import annotations
 
 import glob
@@ -31,9 +23,7 @@ def _runnable(p: str) -> bool:
     return os.path.isfile(p) and os.access(p, os.X_OK) and (not system.WINDOWS or p.lower().endswith(".exe"))
 
 
-def _which(name: str, configured: str = "") -> Optional[str]:
-    """Settings' path, then the PATH, the usual folders (system.engine_dirs) and
-    the data folder's engines/ (e.g. stockfish-windows-x86-64-avx2.exe unzipped there)."""
+def find(name: str, configured: str = "") -> Optional[str]:
     if configured and _runnable(configured):
         return configured
     p = shutil.which(name)
@@ -53,9 +43,8 @@ def maia_dirs(settings: dict) -> list[str]:
 
 
 def maia_weights(settings: dict) -> dict[int, str]:
-    """{rating band: path} for every maia-XXXX.pb.gz found."""
     out: dict[int, str] = {}
-    for d in reversed(maia_dirs(settings)):  # earlier dirs win
+    for d in reversed(maia_dirs(settings)):
         for f in glob.glob(os.path.join(d, "maia-*.pb.gz")):
             m = re.search(r"maia-(\d{4})\.pb\.gz$", f)
             if m:
@@ -74,8 +63,8 @@ def book_path(settings: dict) -> Optional[str]:
 def status(settings: dict) -> dict:
     weights = maia_weights(settings)
     return {
-        "stockfish": _which("stockfish", settings.get("stockfish_path", "")),
-        "lc0": _which("lc0", settings.get("lc0_path", "")),
+        "stockfish": find("stockfish", settings.get("stockfish_path", "")),
+        "lc0": find("lc0", settings.get("lc0_path", "")),
         "maia_weights": {str(k): v for k, v in weights.items()},
         "book": book_path(settings),
         "data_dir": store.data_dir(),
@@ -85,10 +74,9 @@ def status(settings: dict) -> dict:
 
 
 def pick_maia(settings: dict, rating: Optional[int] = None) -> tuple[Optional[str], Optional[str]]:
-    """(lc0 path, weights path) for the band nearest a rating (a game's own, else yours), or (None, None)."""
     if not settings.get("use_maia", True):
         return None, None
-    lc0 = _which("lc0", settings.get("lc0_path", ""))
+    lc0 = find("lc0", settings.get("lc0_path", ""))
     weights = maia_weights(settings)
     if not lc0 or not weights:
         return None, None
@@ -97,14 +85,10 @@ def pick_maia(settings: dict, rating: Optional[int] = None) -> tuple[Optional[st
     return lc0, weights[band]
 
 
-# ---------------------------------------------------------------------------
-# Analysis queue: one game at a time, in a background thread
-# ---------------------------------------------------------------------------
-
 class Analyser:
     def __init__(self):
         self.q: "queue.Queue[str]" = queue.Queue()
-        self.jobs: dict[str, dict] = {}     # game id -> {state, done, total, error, queued_at}
+        self.jobs: dict[str, dict] = {}
         self.lock = threading.Lock()
         self.cancelled: set[str] = set()
         threading.Thread(target=self._worker, daemon=True, name="analyser").start()
@@ -130,7 +114,6 @@ class Analyser:
 
     def snapshot(self) -> list[dict]:
         with self.lock:
-            # drop finished jobs older than 10 minutes
             now = time.time()
             for k in [k for k, j in self.jobs.items() if j["state"] in ("done", "error", "cancelled") and now - j.get("ended", now) > 600]:
                 del self.jobs[k]
@@ -152,7 +135,7 @@ class Analyser:
             except Exception as e:
                 j["state"] = "error"
                 j["error"] = str(e) or e.__class__.__name__
-                if not isinstance(e, RuntimeError):  # RuntimeErrors are messages for the user
+                if not isinstance(e, RuntimeError):
                     traceback.print_exc()
             j["ended"] = time.time()
 
@@ -164,19 +147,18 @@ class Analyser:
         color = j.get("color") or g.get("player_color")
         if color not in ("White", "Black"):
             raise RuntimeError("Which side are you? Pick White or Black for this game.")
-        sf = _which("stockfish", settings.get("stockfish_path", ""))
+        sf = find("stockfish", settings.get("stockfish_path", ""))
         if not sf:
             raise RuntimeError(system.install_hint("stockfish"))
         game = chess.pgn.read_game(io.StringIO(g["pgn"]))
         my_elo = (g["white_elo"] if color == "White" else g["black_elo"]) or store.my_rating(g.get("tc_category"), settings)
-        lc0, weights = pick_maia(settings, my_elo)    # V11: Maia at this game's rating, not one typed number
+        lc0, weights = pick_maia(settings, my_elo)
 
         def progress(done, total):
             j["done"], j["total"] = done, total
             if gid in self.cancelled:
                 raise _Cancelled()
 
-        # low priority, so the Mac stays responsive while a queue runs
         engine_cmd = system.low_priority(sf)
         review = analyze_game(
             game, engine_cmd, color, my_elo, store.thresholds_from(settings),

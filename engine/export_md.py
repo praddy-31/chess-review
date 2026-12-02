@@ -1,17 +1,3 @@
-"""
-Markdown export of a review, for pasting into an Obsidian note.
-
-The moves go in a fenced ```chess block in the format the Chess Tree plugin
-renders (optional `r:true` to show the board from Black's side, optional
-[FEN "..."] header, then PGN movetext). Engine lines can be included as PGN
-variations in parentheses and short {comments} - Chess Tree is a variation
-tree viewer, so the best line and the refutation become clickable branches
-at each flagged move. Switch them off if your plugin version does not show
-them.
-
-No tags, no links: you manage those in Obsidian.
-"""
-
 from __future__ import annotations
 
 import chess
@@ -19,7 +5,6 @@ import chess
 from chess_analysis import GameReview, summarize
 
 NOTABLE = {"Inaccuracy", "Mistake", "Blunder"}
-# a move's initiative (stored as phase: Attack / Defense / Neutral, from the threat probes)
 INITIATIVE = {"Attack": "attacking", "Defense": "defending", "Neutral": "no threats either way"}
 
 
@@ -29,10 +14,9 @@ def _movetext(review: GameReview, with_lines: bool, with_comments: bool) -> str:
     for p in review.raw:
         m = by_ply.get(p.ply)
         flagged = m is not None and (m.severity in NOTABLE or m.missed_opportunity)
-        # move number: always for White; for Black only after a comment/variation broke the pair
         needs_num = p.color == "White" or (out and out[-1].endswith((")", "}")))
         tok = f"{p.move_number}." + ("" if p.color == "White" else "..") + " " + p.played_san if needs_num else p.played_san
-        if m is not None:  # PGN annotation glyphs: ?! ? ?? for errors, ! great, !! brilliant
+        if m is not None:
             tok += {"Inaccuracy": "?!", "Mistake": "?", "Blunder": "??", "Great": "!", "Brilliant": "!!"}.get(m.severity, "")
         out.append(tok)
         if flagged and with_comments:

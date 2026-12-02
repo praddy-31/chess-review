@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Fake lc0 for tests. FAKE_LC0_MODE=die -> exits on first 'go' (bad weights); ok -> prints VerboseMoveStats-style policy."""
 import os, sys, random, chess
 mode = os.environ.get("FAKE_LC0_MODE", "ok")
 board = chess.Board()

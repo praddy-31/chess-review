@@ -1,12 +1,3 @@
-"""
-Cross-game numbers for the Insights page: accuracy per game over time, where
-errors cluster (rates, not counts, so a category you play a lot isn't blamed
-just for being common), time use, and a comparison across time controls.
-
-Every view can be narrowed to one time control (bullet / blitz / rapid / ...);
-the "By time control" table always shows all of them side by side.
-"""
-
 from __future__ import annotations
 
 from chess_analysis import time_control_parts
@@ -25,7 +16,6 @@ def _tc(e: dict) -> str:
 
 
 def _time_use(entries: list[dict], typical: dict | None = None) -> dict | None:
-    """Quick / low-clock counts with limits scaled to each game's own time control."""
     flagged = fast = low = n_timed = fast_moves = 0
     spent_f, spent_ok, n_ok = 0.0, 0.0, 0
     for e in entries:
@@ -72,8 +62,6 @@ def _tc_row(tc: str, entries: list[dict], typical: dict | None = None) -> dict:
 
 
 def build(entries: list[dict], tc: str = "all", typical: dict | None = None) -> dict:
-    """typical: {time control: your median moves per game} where known."""
-    """entries: store.all_reviews() output (oldest first)."""
     entries = [e for e in entries if e["review"].moves]
     present = [k for k in TC_ORDER if any(_tc(e) == k for e in entries)]
     by_tc = [_tc_row(k, [e for e in entries if _tc(e) == k], typical) for k in present]

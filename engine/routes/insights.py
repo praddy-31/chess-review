@@ -1,8 +1,6 @@
-"""
-Insights: the skill profile, by phase, weekly focus, mistakes you repeat, the weekly note, opponents, the study plan.
-"""
-
 from __future__ import annotations
+
+import re
 
 import api
 from api import ApiError, route
@@ -33,11 +31,10 @@ def api_profile(body, q):
 
 @route("GET", r"/api/phases")
 def api_phases(body, q):
-    """V10: accuracy by phase over the months, and where your errors land."""
     tc = (q.get("tc") or [""])[0]
     tc = "" if tc == "all" else tc
     days = max(7, min(int((q.get("days") or ["90"])[0] or 90), 3650))
-    return {**phases.trends(tc, days), "heat": phases.heatmap(tc)}
+    return phases.build(tc, days)
 
 
 @route("POST", r"/api/focus")
@@ -57,7 +54,6 @@ def api_focus_clear(body, q):
 
 @route("POST", r"/api/analyse-recent")
 def api_analyse_recent(body, q):
-    """Queue your most recent unanalysed games (you start it; never automatic)."""
     b = body or {}
     api.need_stockfish()
     n = max(1, min(int(b.get("n", 50)), 500))
@@ -91,6 +87,8 @@ def api_opponent(body, q, name):
     try:
         return opponents.profile(name)
     except KeyError:
+        if re.fullmatch(r"Maia \d{4}", name.strip()):
+            raise ApiError(404, "Games against Maia aren't on opponent pages: Play lists them.")
         raise ApiError(404, "no games against that player")
 
 

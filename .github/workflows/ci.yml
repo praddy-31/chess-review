@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  # The two checks every change must pass, on an Apple silicon Mac like the release.
+  # The checks every change must pass, on an Apple silicon Mac like the release.
   checks:
     runs-on: macos-14
     steps:
@@ -18,12 +18,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: JavaScript syntax
+        run: for f in web/*.js; do node --check "$f"; done
+      - name: JavaScript tests
+        run: node --test tests/web/*.test.js
       - name: Stockfish
         run: brew install stockfish
       - name: Engine environment
         run: |
           python -m venv engine/.venv
-          engine/.venv/bin/pip install -r engine/requirements.txt playwright
+          engine/.venv/bin/pip install -r engine/requirements.txt playwright==1.64.0
           engine/.venv/bin/python -m playwright install chromium
       - name: Self-test
         working-directory: engine
@@ -57,6 +64,8 @@ jobs:
           cache: npm
           cache-dependency-path: tauri/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tauri/src-tauri
@@ -72,3 +81,7 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Clippy
+        if: runner.os == 'macOS'          # after the build: Tauri wants the frozen engine in place
+        working-directory: tauri/src-tauri
+        run: cargo clippy --release --locked -- -D warnings

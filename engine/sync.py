@@ -1,29 +1,3 @@
-"""
-Account sync: pulls your game list from chess.com and Lichess into the Library.
-
-Runs only when you press Sync (never on its own), and only adds games - it
-never analyses them. Public APIs, no login:
-
-  chess.com  /pub/player/<user>/games/archives -> one request per month.
-             The first sync reads every month; later syncs re-read the last
-             synced month and anything newer.
-  Lichess    /api/games/user/<user> as NDJSON with clocks and opening names,
-             since the newest game already synced. Anonymous rate is about
-             20 games a second, so a first sync of thousands of games takes
-             a few minutes.
-
-Only standard chess is kept (no variants). Games already in the Library are
-skipped (ids come from the game URL, so a pasted chess.com game and a synced
-one are the same game).
-
-Selective sync (Settings > Sync): a time window, time controls and an
-opponent rating range. chess.com months before the window are not fetched at
-all; Lichess gets `since` and `perfType`; everything else is filtered per
-game. Changing the filters re-reads the months in range once (games already
-in the Library are skipped). `outside()` lists Library games the filters
-exclude, for the "trim" button.
-"""
-
 from __future__ import annotations
 
 import io
@@ -39,6 +13,7 @@ import datetime as dt
 
 import chess.pgn
 
+import dates
 import store
 from chess_analysis import USER_AGENT, time_control_category
 
@@ -75,10 +50,7 @@ WINDOW_MONTHS = {"3m": 3, "6m": 6, "12m": 12, "24m": 24}
 
 
 def sync_filter(settings: dict, today: Optional[dt.date] = None) -> dict:
-    """The selective-sync filter from Settings: since (YYYY-MM-DD or ''),
-    tcs (list, empty = all), opp_min / opp_max (int or None), key (changes
-    only when you change the settings, not as a rolling window moves)."""
-    today = today or dt.date.today()
+    today = today or dates.today_date()
     w = settings.get("sync_window") or "all"
     since = ""
     if w in WINDOW_MONTHS:
@@ -115,20 +87,16 @@ def keep(f: dict, played_at: str, tc_category: str, opp_elo) -> bool:
 
 
 def outside(f: dict) -> list:
-    """Synced Library games the filter excludes (pasted / imported games are never trimmed)."""
     return [g for g in store.list_games()
             if g.get("source") in ("chesscom", "lichess")
             and not keep(f, g.get("played_at") or "", g.get("tc_category") or "", g.get("opp_elo"))]
 
 
 class Syncer:
-    """One sync at a time, in a background thread. `status` is polled by the UI."""
-
     def __init__(self):
         self.lock = threading.Lock()
         self.status = {"state": "idle"}
         self.cancel_flag = threading.Event()
-        # injectable for tests
         self.get_json: Callable[[str], dict] = http_json
         self.get_lines: Callable[[str], object] = http_lines
 
@@ -155,7 +123,6 @@ class Syncer:
         st["last"] = json.loads(store.get_meta("last_sync") or "null")
         return st
 
-    # ------------------------------------------------------------------
     def _check(self):
         if self.cancel_flag.is_set():
             raise SyncCancelled()
@@ -174,12 +141,12 @@ class Syncer:
                 if g is None or g.errors or not list(g.mainline_moves()):
                     continue
                 if getattr(self, "_deleted", None) and store.game_id_for(g) in self._deleted:
-                    continue   # you deleted this one on purpose
+                    continue
                 if f and f["active"]:
                     h = g.headers
                     me = store.player_color_for(h, names)
-                    opp = store._int(h.get("BlackElo" if me == "White" else "WhiteElo")) if me else None
-                    if not keep(f, store._played_at(h), time_control_category(h.get("TimeControl", "")), opp):
+                    opp = store.to_int(h.get("BlackElo" if me == "White" else "WhiteElo")) if me else None
+                    if not keep(f, store.played_at(h), time_control_category(h.get("TimeControl", "")), opp):
                         filtered += 1
                         continue
                 _, new = store.add_game(g, settings, con)
@@ -194,7 +161,6 @@ class Syncer:
 
     def _run(self, users: dict):
         if store.get_settings().get("restore_deleted"):
-            # bring deleted games back: forget them and fetch every month again (existing games are skipped)
             store.forget_deleted()
             store.set_meta("sync_state", "{}")
             store.set_settings({"restore_deleted": False})
@@ -202,7 +168,6 @@ class Syncer:
         state = json.loads(store.get_meta("sync_state") or "{}")
         self._filter = sync_filter(store.get_settings())
         if state.get("filter_key", self._filter["key"]) != self._filter["key"]:
-            # filters changed: read the months in range again (existing games are skipped)
             state = {}
         state["filter_key"] = self._filter["key"]
         started = self.status["started"]
@@ -214,7 +179,7 @@ class Syncer:
             final = "done"
         except SyncCancelled:
             final = "cancelled"
-        except Exception as e:  # unexpected - keep what was added
+        except Exception as e:
             with self.lock:
                 self.status["errors"].append(f"{e.__class__.__name__}: {e}")
             final = "error"
@@ -248,9 +213,14 @@ class Syncer:
             with self.lock:
                 self.status["errors"].append(f"chess.com: could not connect ({e.__class__.__name__})")
             return
-        last = st.get("last_month")  # 'YYYY/MM'
+        if not st.get("retries_months"):
+            st.pop("last_month", None)
+            st["retries_months"] = True
+            state["chesscom"] = st
+        last = st.get("last_month")
         first = self._filter["since"][:7].replace("-", "/") if self._filter["since"] else ""
         todo = [u for u in archives if (not last or u.rstrip("/")[-7:] >= last) and u.rstrip("/")[-7:] >= first]
+        gap = False
         for k, url in enumerate(todo, 1):
             self._check()
             month = url.rstrip("/")[-7:]
@@ -260,13 +230,14 @@ class Syncer:
             except Exception as e:
                 with self.lock:
                     self.status["errors"].append(f"chess.com {month}: {e.__class__.__name__}")
+                gap = True
                 continue
             pgns = [g["pgn"] for g in data.get("games", []) if g.get("rules", "chess") == "chess" and g.get("pgn")]
             self._add_pgns(pgns, "chess.com")
-            st["last_month"] = month
-            state["chesscom"] = st
+            if not gap:
+                st["last_month"] = month
             if k < len(todo):
-                time.sleep(0.15)  # chess.com asks for serial, unhurried requests
+                time.sleep(0.15)
 
     def _lichess(self, user: str, state: dict):
         st = state.get("lichess") or {}

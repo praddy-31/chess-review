@@ -1,7 +1,3 @@
-"""
-Status, settings, following Palette, the Library's games, Sync, the analysis queue, saving to Downloads, opening links.
-"""
-
 from __future__ import annotations
 
 import json
@@ -24,8 +20,6 @@ from payload import review_payload
 
 @route("GET", r"/api/palette")
 def api_palette(body, q):
-    """V11: Palette's colours for this app (a local file) and the setup check. The page asks
-    every couple of seconds only while "Follow Palette" is on."""
     return {"following": bool(store.get_settings().get("follow_palette")), **palette.status()}
 
 
@@ -44,7 +38,6 @@ def api_setup_done(body, q):
 
 
 def _with_ratings(s: dict) -> dict:
-    """V11: the settings plus your ratings from your games (read-only keys: saving them back is ignored)."""
     rs = store.my_ratings()
     return {**s, "ratings": rs, "rating_main_tc": store.main_tc(rs, s), "rating_used": store.my_rating(settings=s)}
 
@@ -57,7 +50,10 @@ def api_settings(body, q):
 @route("POST", r"/api/settings")
 def api_settings_set(body, q):
     old = store.get_settings()
-    new = store.set_settings(body or {})
+    try:
+        new = store.set_settings(body or {})
+    except ValueError as e:
+        raise ApiError(400, f"Not saved: {e}.")
     if (old["chesscom_user"], old["lichess_user"]) != (new["chesscom_user"], new["lichess_user"]):
         store.fill_player_colors(new)
     return _with_ratings(new)
@@ -94,16 +90,14 @@ def api_game(body, q, gid):
         g["review"] = review_payload(rv, n, f"your {count} {g.get('tc_category')} games (median {n:.0f} moves)" if n else "")
         _mark_repertoire(g["review"])
         try:
-            plan.log_review(gid)          # counts toward the weekly plan's "review your games"
+            plan.log_review(gid)
         except Exception:
             pass
     return g
 
 
 def _mark_repertoire(rp: dict) -> None:
-    """Your moves in a position you starred: did you play your repertoire move? The first time you
-    didn't is marked on that move (V5)."""
-    from chess_analysis import _epd
+    from chess_analysis import epd
     color = rp.get("player")
     if not color:
         return
@@ -113,7 +107,7 @@ def _mark_repertoire(rp: dict) -> None:
     for p in rp.get("plies", []):
         if not p.get("mine"):
             continue
-        hit = rep.get(_epd(p["fen_before"]))
+        hit = rep.get(epd(p["fen_before"]))
         if not hit:
             continue
         p["rep"] = {"planned_uci": hit[0], "planned": hit[1], "followed": hit[0] == p["played_uci"]}
@@ -144,11 +138,6 @@ def api_storage(body, q):
     return store.storage()
 
 
-@route("POST", r"/api/storage/forget-deleted")
-def api_forget_deleted(body, q):
-    return {"forgotten": store.forget_deleted()}
-
-
 @route("POST", r"/api/games/(?P<gid>[^/]+)/side")
 def api_game_side(body, q, gid):
     color = (body or {}).get("color")
@@ -171,7 +160,6 @@ def api_analyse(body, q, gid):
 
 @route("POST", r"/api/analyse-many")
 def api_analyse_many(body, q):
-    """Queues the games you selected (never anything you didn't pick)."""
     ids = (body or {}).get("ids") or []
     api.need_stockfish()
     n, skipped = 0, 0
@@ -200,7 +188,6 @@ def api_sync_status(body, q):
 
 @route("GET", r"/api/sync/outside")
 def api_sync_outside(body, q):
-    """How many synced games the selective-sync filters exclude."""
     f = sync.sync_filter(store.get_settings())
     out = sync.outside(f) if f["active"] else []
     return {"active": f["active"], "since": f["since"], "games": len(out),
@@ -209,8 +196,6 @@ def api_sync_outside(body, q):
 
 @route("POST", r"/api/sync/trim")
 def api_sync_trim(body, q):
-    """Removes synced games outside the filters. Not remembered as deleted:
-    widen the filters and the next Sync brings them back."""
     f = sync.sync_filter(store.get_settings())
     if not f["active"]:
         raise ApiError(400, "Set a sync filter first.")
@@ -242,7 +227,6 @@ def api_jobs(body, q):
 
 @route("POST", r"/api/save-download")
 def api_save_download(body, q):
-    """Writes a text file into Downloads (the webview can't download files)."""
     b = body or {}
     name = re.sub(r"[^\w .-]", "_", b.get("name") or "chess-review.md").strip() or "chess-review.md"
     folder = system.downloads_dir()

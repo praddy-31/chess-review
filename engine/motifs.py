@@ -1,21 +1,7 @@
-"""
-V3 Explain: plain-language explanations built only from engine lines.
-
-For every flagged move (and every missed chance) two lines are read:
-  - the engine's best line from the position before the move (what you could have done)
-  - the refutation: the opponent's best line after the move played (what you allowed)
-A small rule set names what happens in each line. Every claim is checked on
-the board with python-chess; when no rule matches, the sentence falls back to
-the evaluation instead of guessing ("the position just gets worse").
-
-Rules (in priority order): mate (and back-rank mate), promotion, fork,
-discovered check, winning an undefended piece, pin, and plain material won
-("wins a knight", "wins the exchange").
-"""
-
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from typing import Optional
 
 import chess
@@ -42,9 +28,6 @@ def _parse_line(board: chess.Board, sans: list[str], limit: int = 10) -> list[ch
 
 
 def _material_desc(won: Counter, lost: Counter) -> Optional[str]:
-    """What the beneficiary netted, in words. Names a piece only when the net
-    value really is that piece (N for two pawns is 'a pawn', not 'a knight'),
-    and names the trade when big pieces changed hands ('the queen for a rook')."""
     net = {pt: won.get(pt, 0) - lost.get(pt, 0) for pt in VAL if pt != chess.KING}
     value = sum(VAL[pt] * n for pt, n in net.items())
     if value < 1:
@@ -72,142 +55,166 @@ def _material_desc(won: Counter, lost: Counter) -> Optional[str]:
     return "a pawn" if value < 1.5 else "two pawns"
 
 
-def analyse_line(board: chess.Board, sans: list[str], horizon: int = 8, ben_cp: Optional[int] = None, ben_mate: Optional[int] = None,
-                 just_lost: Optional[tuple[int, int]] = None) -> dict:
-    """What happens in an engine line, for the side to move at its start ('us').
+@dataclass
+class _Walk:
+    end: chess.Board
+    won: Counter
+    lost: Counter
+    captured_from: set
+    plies: int = 0
+    promotes: bool = False
+    mated: bool = False
 
-    Returns {motif, phrase, short, gain, mate_in, first}; motif is None when
-    nothing concrete happens within the horizon."""
+    @property
+    def gain(self) -> int:
+        return sum(VAL[pt] * c for pt, c in self.won.items()) - sum(VAL[pt] * c for pt, c in self.lost.items())
+
+
+def _walk_line(board: chess.Board, moves: list[chess.Move], horizon: int, just_lost: Optional[tuple[int, int]]) -> _Walk:
     us = board.turn
-    moves = _parse_line(board, sans, limit=12)
-    out = {"motif": None, "phrase": None, "short": None, "gain": 0, "mate_in": None, "first": None}
-    if not moves:
-        return out
-    b = board.copy()
-    first = moves[0]
-    out["first"] = b.san(first)
-    won, lost = Counter(), Counter()
-    if just_lost:           # the move this line answers had just captured one of our pieces
-        lost[just_lost[1]] += 1
-    captured_from = set()   # squares of enemy pieces we take
-    promoted = None
-    mated = False
-    n = 0
+    w = _Walk(board.copy(), Counter(), Counter(), set())
+    if just_lost:
+        w.lost[just_lost[1]] += 1
+    b = w.end
     for k, mv in enumerate(moves):
         mover = b.turn
         if b.is_capture(mv):
             victim = b.piece_at(mv.to_square) or (chess.Piece(chess.PAWN, not mover) if b.is_en_passant(mv) else None)
             if victim:
-                (won if mover == us else lost)[victim.piece_type] += 1
+                (w.won if mover == us else w.lost)[victim.piece_type] += 1
                 if mover == us:
-                    captured_from.add(mv.to_square)
-        if mv.promotion and mover == us and promoted is None and k < 6:
-            promoted = (k, mv)
+                    w.captured_from.add(mv.to_square)
+        if mv.promotion and mover == us and k < 6:
+            w.promotes = True
         b.push(mv)
-        n = k + 1
+        w.plies = k + 1
         if b.is_checkmate():
-            mated = b.turn != us
+            w.mated = b.turn != us
             break
-        # stop at the horizon unless the line is mid-exchange (last move a capture)
-        if n >= horizon and not (k + 1 < len(moves) and b.is_capture(moves[k + 1])):
+        if w.plies >= horizon and not (k + 1 < len(moves) and b.is_capture(moves[k + 1])):
             break
-    gain_desc = _material_desc(won, lost)
-    out["gain"] = sum(VAL[pt] * c for pt, c in won.items()) - sum(VAL[pt] * c for pt, c in lost.items())
-    # A line cut off mid-sequence can show material that is won back later.
-    # Only claim a gain the engine's eval for this side agrees with.
-    if gain_desc and ben_mate is None and ben_cp is not None and ben_cp < 60 * min(out["gain"], 5):
-        gain_desc = None
+    return w
 
-    # 1. mate
-    if mated:
-        mate_in = (n + 1) // 2
-        out["mate_in"] = mate_in
-        final = b.peek()
-        king_sq = b.king(b.turn)
-        mater = b.piece_at(final.to_square)
-        back = chess.BB_RANK_1 if b.turn == chess.WHITE else chess.BB_RANK_8
-        back_rank = (mater and mater.piece_type in (chess.ROOK, chess.QUEEN) and king_sq is not None
-                     and chess.BB_SQUARES[king_sq] & back and chess.BB_SQUARES[final.to_square] & back)
-        kind = "back-rank mate" if back_rank else "mate"
-        out.update(motif="back-rank mate" if back_rank else "mate",
-                   phrase=f"mates in {mate_in}" if mate_in > 1 else "is mate",
-                   short=f"{kind} in {mate_in}" if mate_in > 1 else kind)
-        return out
 
-    before = board.copy()
-    after_first = board.copy()
-    after_first.push(first)
-    moved = after_first.piece_at(first.to_square)
+def _claimed_gain(w: _Walk, ben_cp: Optional[int], ben_mate: Optional[int]) -> Optional[str]:
+    desc = _material_desc(w.won, w.lost)
+    if desc and ben_mate is None and ben_cp is not None and ben_cp < 60 * min(w.gain, 5):
+        return None
+    return desc
 
-    # 2. promotion
-    if promoted is not None:
-        out.update(motif="promotion", phrase="pushes through to promote" + (f" and wins {gain_desc}" if gain_desc else ""),
-                   short="promotes")
-        return out
 
-    # 3. fork: the moved piece attacks two valuable enemy pieces (or the king and one)
-    if moved and gain_desc:
-        targets = []
-        for sq in after_first.attacks(first.to_square):
-            p = after_first.piece_at(sq)
-            if p and p.color != us and (p.piece_type == chess.KING or VAL[p.piece_type] >= 3
-                                        or (VAL[p.piece_type] > VAL[moved.piece_type] and VAL[p.piece_type] > 0)):
-                targets.append((sq, p))
-        # a real fork: one of the forked pieces (not the king) is the one we win
-        won_target = any(sq in captured_from for sq, p in targets if p.piece_type != chess.KING)
-        if len(targets) >= 2 and won_target:
-            targets.sort(key=lambda t: t[1].piece_type != chess.KING)
-            names = [("the king" if p.piece_type == chess.KING else f"the {NAME[p.piece_type]} on {_sq(sq)}") for sq, p in targets[:2]]
-            out.update(motif="fork", phrase=f"forks {names[0]} and {names[1]} and wins {gain_desc}",
-                       short=f"{NAME[moved.piece_type]} fork")
-            return out
+def _found(motif: str, phrase: str, short: str) -> dict:
+    return {"motif": motif, "phrase": phrase, "short": short}
 
-    # 4. discovered check
-    if before.gives_check(first):
-        checkers = after_first.checkers()
-        if checkers and first.to_square not in checkers:
-            out.update(motif="discovered check", phrase="is a discovered check" + (f" that wins {gain_desc}" if gain_desc else ""),
-                       short="discovered check")
-            return out
 
-    # 5. capturing an undefended (or under-defended) piece
+def _mate(w: _Walk) -> Optional[dict]:
+    if not w.mated:
+        return None
+    b = w.end
+    mate_in = (w.plies + 1) // 2
+    final = b.peek()
+    king_sq = b.king(b.turn)
+    mater = b.piece_at(final.to_square)
+    back = chess.BB_RANK_1 if b.turn == chess.WHITE else chess.BB_RANK_8
+    back_rank = (mater and mater.piece_type in (chess.ROOK, chess.QUEEN) and king_sq is not None
+                 and chess.BB_SQUARES[king_sq] & back and chess.BB_SQUARES[final.to_square] & back)
+    kind = "back-rank mate" if back_rank else "mate"
+    return {**_found(kind, f"mates in {mate_in}" if mate_in > 1 else "is mate",
+                     f"{kind} in {mate_in}" if mate_in > 1 else kind), "mate_in": mate_in}
+
+
+def _promotion(w: _Walk, gain_desc: Optional[str]) -> Optional[dict]:
+    if not w.promotes:
+        return None
+    return _found("promotion", "pushes through to promote" + (f" and wins {gain_desc}" if gain_desc else ""), "promotes")
+
+
+def _fork(board: chess.Board, first: chess.Move, after: chess.Board, w: _Walk, gain_desc: Optional[str]) -> Optional[dict]:
+    moved = after.piece_at(first.to_square)
+    if not (moved and gain_desc):
+        return None
+    targets = []
+    for sq in after.attacks(first.to_square):
+        p = after.piece_at(sq)
+        if p and p.color != board.turn and (p.piece_type == chess.KING or VAL[p.piece_type] >= 3
+                                            or (VAL[p.piece_type] > VAL[moved.piece_type] and VAL[p.piece_type] > 0)):
+            targets.append((sq, p))
+    won_target = any(sq in w.captured_from for sq, p in targets if p.piece_type != chess.KING)
+    if len(targets) < 2 or not won_target:
+        return None
+    targets.sort(key=lambda t: t[1].piece_type != chess.KING)
+    names = [("the king" if p.piece_type == chess.KING else f"the {NAME[p.piece_type]} on {_sq(sq)}") for sq, p in targets[:2]]
+    return _found("fork", f"forks {names[0]} and {names[1]} and wins {gain_desc}", f"{NAME[moved.piece_type]} fork")
+
+
+def _discovered_check(board: chess.Board, first: chess.Move, after: chess.Board, gain_desc: Optional[str]) -> Optional[dict]:
+    if not board.gives_check(first):
+        return None
+    checkers = after.checkers()
+    if not checkers or first.to_square in checkers:
+        return None
+    return _found("discovered check", "is a discovered check" + (f" that wins {gain_desc}" if gain_desc else ""), "discovered check")
+
+
+def _loose_piece(board: chess.Board, first: chess.Move, gain_desc: Optional[str],
+                 just_lost: Optional[tuple[int, int]]) -> Optional[dict]:
     recapture = just_lost is not None and first.to_square == just_lost[0]
-    if before.is_capture(first) and gain_desc and not recapture:
-        victim = before.piece_at(first.to_square)
-        attacker = before.piece_at(first.from_square)
-        if victim and attacker:
-            defended = bool(before.attackers(not us, first.to_square))
-            if not defended:
-                out.update(motif="hanging piece", phrase=f"takes the undefended {NAME[victim.piece_type]} on {_sq(first.to_square)}",
-                           short=f"hangs a {NAME[victim.piece_type]}" if victim.piece_type != chess.QUEEN else "hangs the queen")
-                return out
-            if VAL[victim.piece_type] > VAL[attacker.piece_type]:
-                out.update(motif="hanging piece", phrase=f"wins {gain_desc}: the {NAME[victim.piece_type]} on {_sq(first.to_square)} was only defended once",
-                           short=f"loses {gain_desc}")
-                return out
+    if not (board.is_capture(first) and gain_desc and not recapture):
+        return None
+    victim = board.piece_at(first.to_square)
+    attacker = board.piece_at(first.from_square)
+    if not (victim and attacker):
+        return None
+    name, square = NAME[victim.piece_type], _sq(first.to_square)
+    if not board.attackers(not board.turn, first.to_square):
+        return _found("hanging piece", f"takes the undefended {name} on {square}",
+                      f"hangs a {name}" if victim.piece_type != chess.QUEEN else "hangs the queen")
+    if VAL[victim.piece_type] > VAL[attacker.piece_type]:
+        return _found("hanging piece", f"wins {gain_desc}: the {name} on {square} was only defended once", f"loses {gain_desc}")
+    return None
 
-    # 6. pin: after the first move an enemy piece is pinned to its king by the moved piece
-    if moved and gain_desc:
-        for sq, p in after_first.piece_map().items():
-            if p.color != us and p.piece_type not in (chess.KING, chess.PAWN) and after_first.is_pinned(not us, sq):
-                if first.to_square in after_first.pin(not us, sq):
-                    out.update(motif="pin", phrase=f"pins the {NAME[p.piece_type]} on {_sq(sq)} to the king and wins {gain_desc}",
-                               short="pin")
-                    return out
 
-    # 7. material
-    if gain_desc and out["gain"] >= 1:
-        out.update(motif="material", phrase=f"wins {gain_desc}", short=f"loses {gain_desc}")
+def _pin(board: chess.Board, first: chess.Move, after: chess.Board, gain_desc: Optional[str]) -> Optional[dict]:
+    if not (after.piece_at(first.to_square) and gain_desc):
+        return None
+    them = not board.turn
+    for sq, p in after.piece_map().items():
+        if p.color == them and p.piece_type not in (chess.KING, chess.PAWN) and after.is_pinned(them, sq):
+            if first.to_square in after.pin(them, sq):
+                return _found("pin", f"pins the {NAME[p.piece_type]} on {_sq(sq)} to the king and wins {gain_desc}", "pin")
+    return None
+
+
+def _material(w: _Walk, gain_desc: Optional[str]) -> Optional[dict]:
+    if gain_desc and w.gain >= 1:
+        return _found("material", f"wins {gain_desc}", f"loses {gain_desc}")
+    return None
+
+
+def analyse_line(board: chess.Board, sans: list[str], horizon: int = 8, ben_cp: Optional[int] = None, ben_mate: Optional[int] = None,
+                 just_lost: Optional[tuple[int, int]] = None) -> dict:
+    moves = _parse_line(board, sans, limit=12)
+    out = {"motif": None, "phrase": None, "short": None, "gain": 0, "mate_in": None, "first": None}
+    if not moves:
         return out
+    first = moves[0]
+    after = board.copy()
+    after.push(first)
+    w = _walk_line(board, moves, horizon, just_lost)
+    gain_desc = _claimed_gain(w, ben_cp, ben_mate)
+    out.update(first=board.san(first), gain=w.gain)
+    found = (_mate(w)
+             or _promotion(w, gain_desc)
+             or _fork(board, first, after, w, gain_desc)
+             or _discovered_check(board, first, after, gain_desc)
+             or _loose_piece(board, first, gain_desc, just_lost)
+             or _pin(board, first, after, gain_desc)
+             or _material(w, gain_desc))
+    out.update(found or {})
     return out
 
 
-# ---------------------------------------------------------------------------
-# Sentences
-# ---------------------------------------------------------------------------
-
 def _pawns(cp: Optional[int], mate: Optional[int]) -> str:
-    """Eval for the side in question, as words people use."""
     if mate is not None:
         return f"mate in {abs(mate)}" if mate > 0 else f"getting mated in {abs(mate)}"
     v = (cp or 0) / 100
@@ -220,21 +227,7 @@ def _fmt(v: float, mate: Optional[int] = None) -> str:
     return "0.0" if abs(v) < 0.05 else f"{v:+.1f}"
 
 
-def _standing_word(win: float) -> str:
-    if win >= 90:
-        return "winning"
-    if win >= 65:
-        return "better"
-    if win > 35:
-        return "about equal"
-    if win > 10:
-        return "worse"
-    return "lost"
-
-
 def explain(ply: dict, prev: Optional[dict], names: dict) -> Optional[dict]:
-    """ply / prev: payload ply dicts (both sides analysed). names: {'White': 'you'/'Jerry90', ...}.
-    Returns {'sentence', 'better', 'allowed', 'motif_best', 'motif_ref', 'tags'} or None for unflagged moves."""
     sev = ply.get("severity")
     flagged = ply.get("flagged")
     if not flagged:
@@ -261,7 +254,6 @@ def explain(ply: dict, prev: Optional[dict], names: dict) -> Optional[dict]:
     for_whom = "you" if you else names[mover]
     err = sev in ("Inaccuracy", "Mistake", "Blunder")
 
-    # one short verdict line: what went wrong (or what was missed), then tags
     if ref["motif"] in ("mate", "back-rank mate") and reply:
         verdict = f"Walks into {ref['short']} ({reply})"
     elif ref["motif"] in ("hanging piece", "material") and reply and err:
@@ -297,7 +289,6 @@ def explain(ply: dict, prev: Optional[dict], names: dict) -> Optional[dict]:
 
 
 def _won(m: dict) -> str:
-    """The material a line wins, from its phrase ("wins the exchange", "takes the undefended rook on c5")."""
     ph = m["phrase"] or ""
     if "undefended " in ph:
         return "the " + ph.split("undefended ")[-1].split(" on ")[0]
@@ -305,7 +296,6 @@ def _won(m: dict) -> str:
 
 
 def _tactic(m: dict) -> str:
-    """'a knight fork that wins the rook', 'a pin that wins a bishop', 'which promotes'."""
     ph = m["phrase"] or ""
     gain = ph.split("wins ")[-1] if "wins " in ph else ""
     if m["motif"] == "promotion":
@@ -314,7 +304,6 @@ def _tactic(m: dict) -> str:
 
 
 def key_moments(plies: list[dict], names: dict, k: int = 3) -> list[dict]:
-    """The k biggest turning points, either side, in game order."""
     cands = []
     for p in plies:
         if not p.get("flagged"):

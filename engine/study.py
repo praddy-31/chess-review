@@ -1,28 +1,3 @@
-"""
-Opening study: your repertoire learnt line by line (the Openings redesign, Oct 4).
-
-A line runs from the start position to the end of your repertoire: your
-starred move at each of your turns, and every opponent reply that leads to
-another starred position branches into its own line. Lines are rebuilt from
-the `repertoire` table whenever it changes; a line that grows keeps its
-progress (and comes back for review so you see the new moves).
-
-States of one line:
-  new       in the repertoire, not studied
-  learning  studied today; same-day steps: again ~10 minutes later, then at
-            the end of the session
-  review    due after 1, 3, 7, 16, 35, 80, 180 days, one step further after
-            each clean recall; a miss sends it back to the same-day steps
-  learned   (a flag on review lines) recalled cleanly 7+ days after you
-            learned it
-
-Daily numbers: new lines per day (Settings, 3); every due review. Extra
-rounds after that are logged as practice and don't move the schedule.
-
-Games: when a new game of yours leaves a line you are reviewing at one of
-your moves, that line moves one step back (due in 7 days -> due in 3).
-"""
-
 from __future__ import annotations
 
 import datetime as _dt
@@ -32,14 +7,16 @@ from typing import Optional
 
 import chess
 
+import dates
+import repertoire
 import store
-from chess_analysis import _epd, openings
+from chess_analysis import epd, openings
 
-LADDER = [1, 3, 7, 16, 35, 80, 180]       # review intervals in days
-STEP1_SECONDS = 600                        # the first same-day step
-MISS_SECONDS = 60                          # a missed line comes back almost at once
+LADDER = [1, 3, 7, 16, 35, 80, 180]
+STEP1_SECONDS = 600
+MISS_SECONDS = 60
 LEARNED_AFTER_DAYS = 7
-MAX_LINES = 800                            # per colour
+MAX_LINES = 800
 MAX_PLIES = 80
 
 SCHEMA = """
@@ -64,13 +41,8 @@ CREATE TABLE IF NOT EXISTS explorer_cache (fen TEXT PRIMARY KEY, data TEXT NOT N
 
 
 def ensure_schema(con) -> None:
-    import repertoire as rp
-    rp.ensure_schema(con)
+    repertoire.ensure_schema(con)
     con.executescript(SCHEMA)
-
-
-def today() -> str:
-    return _dt.date.today().isoformat()
 
 
 def day_start(day: str) -> float:
@@ -78,24 +50,18 @@ def day_start(day: str) -> float:
 
 
 def in_days(n: int) -> float:
-    return day_start((_dt.date.today() + _dt.timedelta(days=n)).isoformat())
+    return day_start((dates.today_date() + _dt.timedelta(days=n)).isoformat())
 
 
 def end_of_today() -> float:
     return in_days(1) - 1
 
 
-# ---------------------------------------------------------------------------
-# line length for an opening you learn: a 1-5 scale around your rating
-# ---------------------------------------------------------------------------
-
 LEVELS = {1: "Short", 2: "Shorter", 3: "Recommended", 4: "Longer", 5: "To the end of theory"}
 
 
 def level_moves(level: int, rating: Optional[int]) -> int:
-    """Your moves per line at each level; 3 is the rating-based recommendation."""
-    import repertoire as rp
-    cap = rp.depth_cap(rating)
+    cap = repertoire.depth_cap(rating)
     return {1: max(3, cap - 4), 2: max(4, cap - 2), 3: cap, 4: cap + 4}.get(int(level), 30)
 
 
@@ -103,17 +69,12 @@ def levels(rating: Optional[int]) -> list[dict]:
     return [{"level": k, "name": v, "moves": level_moves(k, rating) if k < 5 else None} for k, v in LEVELS.items()]
 
 
-# ---------------------------------------------------------------------------
-# lines from the repertoire
-# ---------------------------------------------------------------------------
-
 def _family(name: str) -> str:
     n = name[4:] if len(name) > 4 and name[0] in "ABCDE" and name[1:3].isdigit() and name[3] == " " else name
     return n.split(":")[0].split(",")[0].strip()
 
 
 def enumerate_lines(color: str, rep: dict) -> list[dict]:
-    """Every line through `rep` ({epd: row}) as {moves, san, mine, opening}."""
     mine_turn = chess.WHITE if color == "White" else chess.BLACK
     out: list[dict] = []
     names = openings()
@@ -130,7 +91,7 @@ def enumerate_lines(color: str, rep: dict) -> list[dict]:
             return
         if len(moves) >= MAX_PLIES:
             return emit(moves, sans, mine, opening, named, start)
-        e = _epd(b.fen())
+        e = epd(b.fen())
         if b.turn == mine_turn:
             r = rep.get(e)
             if r is None or e in seen:
@@ -142,28 +103,26 @@ def enumerate_lines(color: str, rep: dict) -> list[dict]:
             san = b.san(mv)
             nb = b.copy(stack=False)
             nb.push(mv)
-            hit = names.get(_epd(nb.fen()))
+            hit = names.get(epd(nb.fen()))
             walk(nb, moves + [r["uci"]], sans + [san], mine + 1, r["opening"] or opening, hit or named, seen | {e}, start)
         else:
             nexts = []
             for mv in b.legal_moves:
                 nb = b.copy(stack=False)
                 nb.push(mv)
-                if _epd(nb.fen()) in rep:
+                if epd(nb.fen()) in rep:
                     nexts.append((mv, nb))
             if not nexts:
                 return emit(moves, sans, mine, opening, named, start)
             for mv, nb in nexts:
-                hit = names.get(_epd(nb.fen()))
+                hit = names.get(epd(nb.fen()))
                 walk(nb, moves + [mv.uci()], sans + [b.san(mv)], mine, opening, hit or named, seen, start)
 
     walk(chess.Board(), [], [], 0, None, None, frozenset(), 0)
-    # repertoire moves the start can't reach (an opening learnt from move 3, say): lines start there,
-    # with the moves before it played in for you
     roots = sorted((r for e, r in rep.items() if e not in visited and r.get("path") is not None),
                    key=lambda r: len(json.loads(r["path"])))
     for r in roots:
-        if _epd(r["fen"]) in visited or len(out) >= MAX_LINES:
+        if epd(r["fen"]) in visited or len(out) >= MAX_LINES:
             continue
         pre = json.loads(r["path"])
         b, sans, named = chess.Board(), [], None
@@ -171,20 +130,28 @@ def enumerate_lines(color: str, rep: dict) -> list[dict]:
             for u in pre:
                 mv = chess.Move.from_uci(u)
                 sans.append(b.san(mv)); b.push(mv)
-                named = names.get(_epd(b.fen())) or named
+                named = names.get(epd(b.fen())) or named
         except Exception:
             continue
         walk(b, list(pre), sans, 0, r["opening"], named, frozenset(), len(pre))
     return out
 
 
+def set_move(color: str, moves: list[str], uci: Optional[str]) -> dict:
+    if repertoire.star_move(color, moves, uci):
+        sync_lines(color)
+    return {"ok": True}
+
+
+def build_from_games(color: str, rating: Optional[int], tc: str = "", since: str = "") -> dict:
+    got = repertoire.star_from_games(color, rating, tc, since)
+    return {**got, "lines": sync_lines(color)}
+
+
 def sync_lines(color: str) -> dict:
-    """Rebuilds the lines of one colour from the repertoire, keeping each line's progress."""
-    import repertoire as rp
     with store.db() as con:
         ensure_schema(con)
         rep = {r["epd"]: dict(r) for r in con.execute("SELECT epd, uci, opening, reps, due, fen, path FROM repertoire WHERE color = ?", (color,))}
-        # openings learnt before Oct 4 have no study_openings row yet: add them at the recommended length
         for r in con.execute("SELECT opening, MIN(LENGTH(path)), created added, path FROM repertoire WHERE color = ? AND opening IS NOT NULL "
                              "AND opening NOT IN (SELECT opening FROM study_openings WHERE color = ?) GROUP BY opening", (color, color)).fetchall():
             con.execute("INSERT OR IGNORE INTO study_openings (color, opening, moves, level, added) VALUES (?,?,?,3,?)",
@@ -200,9 +167,8 @@ def sync_lines(color: str) -> dict:
         b = chess.Board()
         for u in ln["moves"]:
             b.push(chess.Move.from_uci(u))
-        ln["key"], ln["final_z"] = key, rp.zkey(b)
+        ln["key"], ln["final_z"] = key, repertoire.zkey(b)
         rows.append(ln)
-    # your games that reached each line's end (what you meet most comes first)
     with store.db() as con:
         freq = {}
         zs = list({ln["final_z"] for ln in rows})
@@ -223,7 +189,7 @@ def sync_lines(color: str) -> dict:
                 continue
             parent = max((o for k, o in old.items() if k not in keys and ln["key"].startswith(k + ",")),
                          key=lambda o: len(o["key"]), default=None)
-            if parent:       # the line grew: keep its progress, review the new moves soon
+            if parent:
                 due = parent["due"]
                 if parent["state"] == "review":
                     due = min(due or now, end_of_today())
@@ -248,11 +214,10 @@ def sync_lines(color: str) -> dict:
 
 
 def _seed_from_drills(ln: dict, rep: dict) -> tuple:
-    """A new line whose every move you already drilled starts in review (from the old per-move drills)."""
     b = chess.Board()
     reps, dues = [], []
     for u in ln["moves"]:
-        r = rep.get(_epd(b.fen()))
+        r = rep.get(epd(b.fen()))
         if r is not None and r["uci"] == u:
             reps.append(r["reps"] or 0)
             if r["due"]:
@@ -262,17 +227,13 @@ def _seed_from_drills(ln: dict, rep: dict) -> tuple:
         return "new", 0, None, None
     ladder = min(min(reps) - 1, 2)
     due = day_start(min(dues)) if dues else in_days(1)
-    return "review", ladder, due, today()
+    return "review", ladder, due, dates.today()
 
 
 def sync_all() -> None:
     for c in ("White", "Black"):
         sync_lines(c)
 
-
-# ---------------------------------------------------------------------------
-# what to study now
-# ---------------------------------------------------------------------------
 
 def _line(r) -> dict:
     d = dict(r)
@@ -286,20 +247,16 @@ def _chosen(con) -> set:
 
 
 def card_name(color: str, opening: Optional[str], chosen: set) -> str:
-    """The card a line belongs to: an opening you chose by its exact name, else its family ("Pirc Defense")."""
     if not opening:
         return "Other lines"
     return opening if (color, opening) in chosen else _family(opening)
 
 
 def queue(color: str = "", opening: str = "", more: int = 0, practice: bool = False) -> dict:
-    """Today's session: same-day steps that are due, reviews due today, then new lines up to the daily number
-    (plus `more` extra new lines), and the end-of-session step last. `practice`: up to 10 lines you have
-    studied, picked at random, for extra rounds that don't move the schedule."""
     import random
     s = store.get_settings()
     per_day = max(0, int(s.get("new_lines_per_day", 3) or 0))
-    now, eod, day = time.time(), end_of_today(), today()
+    now, eod, day = time.time(), end_of_today(), dates.today()
     w, a = "1", []
     if color:
         w += " AND color = ?"; a.append(color)
@@ -317,7 +274,7 @@ def queue(color: str = "", opening: str = "", more: int = 0, practice: bool = Fa
         reviews = [_line(r) for r in con.execute(f"SELECT * FROM rep_lines WHERE {w} AND state = 'review' AND due <= ? ORDER BY due, freq DESC", (*a, eod)) if keep(r)]
         news = [_line(r) for r in con.execute(f"SELECT * FROM rep_lines WHERE {w} AND state = 'new' ORDER BY freq DESC, mine, created", a) if keep(r)]
     left = max(0, per_day - learned_today) + max(0, int(more))
-    waiting = [x for x in steps if x["due"] and x["due"] > now]          # the 10-minute step, not yet
+    waiting = [x for x in steps if x["due"] and x["due"] > now]
     soon = [x for x in steps if not x["due"] or x["due"] <= now]
     first = [x for x in soon if x["step"] <= 1]
     last = [x for x in soon if x["step"] >= 2]
@@ -330,8 +287,7 @@ def queue(color: str = "", opening: str = "", more: int = 0, practice: bool = Fa
 
 
 def result(color: str, key: str, clean: bool, practice: bool = False) -> dict:
-    """Records one pass through a line and moves it along (see the module notes)."""
-    now, day = time.time(), today()
+    now, day = time.time(), dates.today()
     with store.db() as con:
         ensure_schema(con)
         r = con.execute("SELECT * FROM rep_lines WHERE color = ? AND key = ?", (color, key)).fetchone()
@@ -353,7 +309,7 @@ def result(color: str, key: str, clean: bool, practice: bool = False) -> dict:
             elif step <= 0:
                 step, due = 1, now + STEP1_SECONDS
             elif step == 1:
-                step, due = 2, now                       # once more at the end of the session
+                step, due = 2, now
             else:
                 st, step, ladder, due = "review", 0, 0, in_days(LADDER[0])
                 learned_on = learned_on or day
@@ -361,7 +317,7 @@ def result(color: str, key: str, clean: bool, practice: bool = False) -> dict:
             kind = "review"
             if clean:
                 reps += 1
-                if learned_on and (_dt.date.today() - _dt.date.fromisoformat(learned_on)).days >= LEARNED_AFTER_DAYS:
+                if learned_on and (dates.today_date() - _dt.date.fromisoformat(learned_on)).days >= LEARNED_AFTER_DAYS:
                     learned = 1
                 ladder = min(ladder + 1, len(LADDER) - 1)
                 due = in_days(LADDER[ladder])
@@ -373,10 +329,6 @@ def result(color: str, key: str, clean: bool, practice: bool = False) -> dict:
         con.execute("INSERT INTO study_log VALUES (?,?,?,?,?,?)", (color, key, day, kind, "clean" if clean else "miss", now))
     return {"state": st, "step": step, "due": due, "learned": bool(learned), "interval": LADDER[ladder] if st == "review" else 0}
 
-
-# ---------------------------------------------------------------------------
-# the overview: one card per opening
-# ---------------------------------------------------------------------------
 
 def overview() -> dict:
     now, eod = time.time(), end_of_today()
@@ -416,7 +368,6 @@ def overview() -> dict:
 
 
 def lines_of(color: str, opening: str) -> list[dict]:
-    """The lines on one card (by family name, or an opening you chose by its exact name)."""
     with store.db() as con:
         ensure_schema(con)
         rows = [_line(r) for r in con.execute("SELECT * FROM rep_lines WHERE color = ? ORDER BY key", (color,))]
@@ -425,7 +376,6 @@ def lines_of(color: str, opening: str) -> list[dict]:
 
 
 def make_due(color: str, key: str = "", prefix: Optional[list] = None) -> int:
-    """Makes a line (or every studied line through `prefix`) due now."""
     with store.db() as con:
         ensure_schema(con)
         if prefix is not None:
@@ -435,14 +385,7 @@ def make_due(color: str, key: str = "", prefix: Optional[list] = None) -> int:
         return con.execute("UPDATE rep_lines SET due = ? WHERE color = ? AND key = ? AND state != 'new'", (time.time(), color, key)).rowcount
 
 
-# ---------------------------------------------------------------------------
-# your games: deviations
-# ---------------------------------------------------------------------------
-
 def apply_games() -> int:
-    """New games that left a line you review at one of your moves move that line one step back.
-    Runs over games imported since the last call; returns how many lines moved."""
-    import repertoire as rp
     last = float(store.get_meta("study_games_at") or 0)
     with store.db() as con:
         ensure_schema(con)
@@ -455,7 +398,7 @@ def apply_games() -> int:
         for color in ("White", "Black"):
             rep = {}
             for r in con.execute("SELECT fen, uci FROM repertoire WHERE color = ?", (color,)):
-                rep[rp.zkey(chess.Board(r["fen"]))] = r["uci"]
+                rep[repertoire.zkey(chess.Board(r["fen"]))] = r["uci"]
             if not rep:
                 continue
             lines = [dict(r) for r in con.execute("SELECT key, moves, ladder, due, learned_on FROM rep_lines WHERE color = ? AND state = 'review'", (color,))]
@@ -484,8 +427,6 @@ def apply_games() -> int:
 
 
 def deviations(days: int = 30, limit: int = 12) -> list[dict]:
-    """Recent games where you or your opponent left your repertoire: who, where, what was played."""
-    import repertoire as rp
     since = time.strftime("%Y-%m-%d", time.gmtime(time.time() - days * 86400))
     out = []
     with store.db() as con:
@@ -493,7 +434,7 @@ def deviations(days: int = 30, limit: int = 12) -> list[dict]:
         for color in ("White", "Black"):
             rep = {}
             for r in con.execute("SELECT fen, uci, san FROM repertoire WHERE color = ?", (color,)):
-                rep[rp.zkey(chess.Board(r["fen"]))] = (r["uci"], r["san"])
+                rep[repertoire.zkey(chess.Board(r["fen"]))] = (r["uci"], r["san"])
             if not rep:
                 continue
             games = con.execute("SELECT id, okey, white, black, played_at, result FROM games WHERE player_color = ? AND played_at >= ? AND source != 'maia' "
@@ -502,7 +443,7 @@ def deviations(days: int = 30, limit: int = 12) -> list[dict]:
                 mv = con.execute("SELECT ply, z, uci, san, z_after FROM op_moves WHERE g = ? ORDER BY ply", (g["okey"],)).fetchall()
                 met, prefix = False, []
                 for i, m in enumerate(mv):
-                    mine = (m["ply"] % 2 == 1) == (color == "White")     # ply 1 = White's first move
+                    mine = (m["ply"] % 2 == 1) == (color == "White")
                     if mine:
                         if m["z"] in rep:
                             met = True
@@ -512,9 +453,8 @@ def deviations(days: int = 30, limit: int = 12) -> list[dict]:
                                             "played": m["san"], "planned": rep[m["z"]][1], "ply": m["ply"]})
                                 break
                         elif met:
-                            break               # past the end of your line
+                            break
                     elif met and m["z_after"] not in rep and i + 1 < len(mv):
-                        # their reply leads to a position where you have no move: a reply your repertoire doesn't cover
                         out.append({"who": "they", "color": color, "game_id": g["id"], "played_at": g["played_at"],
                                     "opponent": g["black"] if color == "White" else g["white"], "moves": list(prefix),
                                     "played": m["san"], "uci": m["uci"], "ply": m["ply"]})
@@ -531,10 +471,6 @@ def deviations(days: int = 30, limit: int = 12) -> list[dict]:
         d["fen"] = b.fen()
     return out[:limit]
 
-
-# ---------------------------------------------------------------------------
-# Insights: one row per opening
-# ---------------------------------------------------------------------------
 
 def insights() -> list[dict]:
     ov = overview()["openings"]
@@ -562,16 +498,11 @@ def insights() -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------------------
-# Lichess opening explorer (optional, off by default; needs your Lichess token)
-# ---------------------------------------------------------------------------
-
 EXPLORER = "https://explorer.lichess.org/lichess"
 BUCKETS = [0, 1000, 1200, 1400, 1600, 1800, 2000, 2200, 2500]
 
 
 def explorer(fen: str) -> Optional[dict]:
-    """Replies played at your level on Lichess (blitz and rapid), cached for 30 days. None when switched off."""
     s = store.get_settings()
     if not s.get("explorer_lookup") or not (s.get("explorer_token") or "").strip():
         return None

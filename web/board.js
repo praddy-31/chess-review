@@ -1,11 +1,3 @@
-// Board drawing and moving. Positions come from Python as FENs; legal moves
-// come from the engine process (/api/position), never from JS rules.
-//
-//   board.draw({fen, lastUci, arrows, flipped, selected, dots, marks, animate})
-//   board.setMoves(legalMoves, onMove)  - make the board playable: click a piece
-//       then a square, or drag it. Legal targets show as dots. onMove(uci) gets
-//       the move (a promotion asks which piece). setMoves(null) turns it off.
-//   board.onSquare = fn(square)          - raw square clicks (kept for callers that want them)
 (function () {
   const FILES = "abcdefgh";
   const KIND = { p: "P", n: "N", b: "B", r: "R", q: "Q", k: "K" };
@@ -16,12 +8,12 @@
     constructor(svg) {
       this.svg = svg;
       this.flipped = false;
-      this.pieces = "cburnett";
+      this.pieces = (typeof S !== "undefined" && S.settings?.pieces) || "cburnett";
       this.onSquare = null;
-      this.moves = null;          // legal moves when playable
+      this.moves = null;
       this.onMove = null;
       this.sel = null;
-      this.state = null;          // last draw() arguments
+      this.state = null;
       this.drag = null;
       this.promo = null;
       svg.setAttribute("viewBox", "0 0 8 8");
@@ -34,7 +26,6 @@
       svg.addEventListener("contextmenu", e => { if (this.moves) e.preventDefault(); });
     }
 
-    // ---- geometry
     xy(sq) {
       const f = FILES.indexOf(sq[0]), r = parseInt(sq[1], 10) - 1;
       return this.flipped ? [7 - f, r] : [f, 7 - r];
@@ -62,7 +53,6 @@
       return null;
     }
 
-    // ---- playing
     setMoves(moves, onMove) {
       this.moves = moves && moves.length ? moves : null;
       this.onMove = onMove || null;
@@ -149,7 +139,7 @@
       this._hover(null);
       const img = this._img(d.from);
       if (img) img.style.opacity = "";
-      if (!d.moved) return;          // a click: keep the selection
+      if (!d.moved) return;
       const [x, y] = this._pt(e);
       const to = this._sqAt(x, y);
       if (to && to !== d.from && this._try(d.from, to, true)) return;
@@ -171,7 +161,6 @@
       h.setAttribute("fill", "none"); h.setAttribute("stroke", "rgba(255,255,255,.75)"); h.setAttribute("stroke-width", ".06");
     }
 
-    // ---- drawing
     squares() {
       let s = "";
       for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
@@ -195,7 +184,6 @@
       if (!sameFen) { this.sel = null; this.promo = null; this.g.pr.innerHTML = ""; }
       this.state = { fen, lastUci, arrows, selected, dots, marks, flipped: this.flipped };
       this.squares();
-      // update the pieces in place (re-creating every image makes the board flicker)
       const want = new Map();
       fen.split(" ")[0].split("/").forEach((row, ri) => {
         let f = 0;
@@ -223,7 +211,6 @@
         img.dataset.sq = sq; img.dataset.nm = nm; img.dataset.set = setName;
         this.g.pc.appendChild(img);
       }
-      // slide the piece that just moved (from where it was), unless motion is reduced
       if (animate && lastUci && prev && prev.fen !== fen && !reduced()) {
         const from = lastUci.slice(0, 2), to = lastUci.slice(2, 4);
         const img = this._img(to);
@@ -277,7 +264,7 @@
         const px = -uy, py = ux;
         a += `<line x1="${sx}" y1="${sy}" x2="${ex}" y2="${ey}" stroke="${color}" stroke-width="0.17" stroke-linecap="${opt.dash ? "butt" : "round"}" opacity="0.85"${opt.dash ? ' stroke-dasharray="0.22 0.14"' : ""}/>`;
         a += `<polygon points="${cx2 - ux * .06},${cy2 - uy * .06} ${ex - px * .24},${ey - py * .24} ${ex + px * .24},${ey + py * .24}" fill="${color}" opacity="0.88"/>`;
-        if (opt.label) {   // a numbered dot near the start of the arrow
+        if (opt.label) {
           const lx = cx1 + ux * .42, ly = cy1 + uy * .42;
           a += `<circle cx="${lx}" cy="${ly}" r="0.17" fill="${color}" stroke="rgba(0,0,0,.35)" stroke-width="0.02"/><text x="${lx}" y="${ly + .065}" font-size="0.19" font-weight="800" text-anchor="middle" fill="#fff" style="font-family:var(--font)">${opt.label}</text>`;
         }
@@ -287,9 +274,5 @@
     }
   }
 
-  // Lichess's mapping from eval (pawns, White's view) to White's win %.
-  function winPct(pawns) { return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * pawns * 100)) - 1); }
-
   window.ChessBoard = Board;
-  window.winPct = winPct;
 })();

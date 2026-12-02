@@ -95,3 +95,25 @@ What each milestone added, oldest first.
   - **New app identifier** `io.github.praddy-31.chess-review`; your data folder doesn't move.
   - **For contributors:** CONTRIBUTING.md, issue forms, a Privacy section and per-system install and build steps in the README.
   - **The v2 import is gone:** Setup, Settings and the empty Library no longer offer to import the old browser app's games, and the app no longer reads Maia weights or the book from the old app's folder. (It copied every reviewed game, analysis included, and listed the old app's leftovers: its LaunchAgent, `streamlit.log` and about 560 MB of Python packages.)
+- **4.0.0 (Dec 2026), the first packaged release (DMG and Homebrew cask):**
+  - **Sync:** a chess.com month that fails to download is asked for again on the next Sync instead of being skipped for good. The first Sync after this update reads every month once, to bring back any month missed before.
+  - **Backups:** a damaged backup, or one with no games, can no longer replace your data; one found damaged at start-up is set aside. A backup file is written whole or not at all, two made in the same second no longer share a name, and the copies made before a restore are kept apart from the newest ten.
+  - **Saving:** reading the database no longer holds up a save, which could fail with "database is locked". A pasted game is added in one step.
+  - **Settings:** a value of the wrong kind or out of range is refused and nothing is saved; one already stored is ignored, so the app still starts. A cleared number box keeps its old value.
+  - **Deleting a game** also removes its convert drills and recurring-mistake cases.
+  - **Insights** shows the latest results straight away after you switch side, analyse or change a username, and opens faster. A move that gives mate counts as winning there and in the opening tree (the opening index is rebuilt once).
+  - **Late answers:** a slow reply no longer replaces a newer screen or pick, lands on another game, position, puzzle, drill or opening, or pulls you back to a screen you had left (Review, Library, Openings, Board, coach, Train, Insights, Settings and Welcome).
+  - **Typing** survives a redraw: move notes, game notes, tags, the Library's search box, and what you had entered in Welcome.
+  - **Buttons** act once, and say so when they fail instead of doing nothing, staying busy or reporting success.
+  - **Leaving a screen** stops its work: the puzzle clock, live engine lines and study sessions. Play pauses once Maia's move is in, and a failed move is given back rather than counted as a loss.
+  - **Dialogs** (Add games, weekly note, study plan, opening picker) behave alike: Escape or a click outside closes, Tab stays inside, and the focus returns to where you were. "Ask me later" can be reached by keyboard.
+  - **Library:** a filter whose last matching choice has gone no longer hides every game; a failed delete keeps your ticks; one game is "1 game".
+  - **Openings:** a failed opening search says why; an opening added after the picker closed shows on the Study overview.
+  - **Opening list:** the saved theory tree is rebuilt whenever the list's content changes, not only its number of lines.
+  - **Train:** the sidebar badge counts all due puzzles, not the filtered ones; a failed Convert move is taken back and the drill carries on.
+  - **Board:** the evaluation bar stops at 10 pawns, as the engine does.
+  - **Review:** in a narrow window the evaluation graph's phase labels stay inside it and apart. Closing the opening picker puts the focus back on Learn an opening.
+  - **Engine:** it answers only requests addressed to its own address, refuses malformed or oversized requests, and keeps `server.json` (which holds the session token) readable only by you.
+  - **Start-up:** an engine that stops while starting says so (it used to say it did not answer within 30 s); the previous start's log is kept as `engine.log.1`; accented letters show correctly on the error page.
+  - **Removed:** unused code and styles, and five requests of the local API that no screen used (`/api/drills`, `/api/drills/result`, `/api/puzzles/stats`, `/api/openings/index`, `/api/storage/forget-deleted`).
+  - **For contributors:** large functions are split into named steps; shared rules (dates, mates, results) each live in one place; the self-test runs by area (`selftest.py sync puzzles`, `--list`); the page's pure helpers have Node tests; the automatic checks also run those and the Rust linter, with pinned build and test tools.

@@ -1,17 +1,10 @@
-// Chess Review - native (Tauri v2) shell.
-//
-// Starts the local engine process (the frozen Python sidecar shipped in
-// Resources/engine/, or `python3 engine/server.py` when run from source),
-// waits for its "LISTENING <port> <token>" line, and opens the main window on
-// http://127.0.0.1:<port>/#<token>. The engine exits by itself when this app
-// quits or crashes (its stdin pipe closes); on a normal quit it is also killed.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -24,8 +17,6 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var(var).unwrap_or_else(|_| ".".into()))
 }
 
-/// The engine's data folder (engine.log goes there). Keep in step with
-/// engine/system.py `data_dir()`; CHESS_REVIEW_DATA overrides both.
 fn data_dir() -> PathBuf {
     let d = if let Ok(d) = std::env::var("CHESS_REVIEW_DATA") {
         PathBuf::from(d)
@@ -46,8 +37,6 @@ fn data_dir() -> PathBuf {
     d
 }
 
-/// Folders where Stockfish and lc0 usually live, which an app started from
-/// Finder or a desktop menu doesn't have on its PATH.
 fn engine_dirs() -> Vec<PathBuf> {
     if cfg!(target_os = "macos") {
         vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()]
@@ -58,7 +47,6 @@ fn engine_dirs() -> Vec<PathBuf> {
     }
 }
 
-/// The engine command: the bundled executable if present, else the source tree.
 fn engine_command(app: &AppHandle) -> Result<Command, String> {
     if let Ok(res) = app.path().resource_dir() {
         let exe = res.join("engine").join(format!("chess-engine{}", std::env::consts::EXE_SUFFIX));
@@ -85,26 +73,37 @@ fn engine_command(app: &AppHandle) -> Result<Command, String> {
     Err("the engine is missing from the app bundle".into())
 }
 
+fn open_log(dir: &Path) -> std::io::Result<File> {
+    let log = dir.join("engine.log");
+    let _ = fs::rename(&log, dir.join("engine.log.1"));
+    File::create(log)
+}
+
+fn start_failure(e: RecvTimeoutError) -> &'static str {
+    match e {
+        RecvTimeoutError::Disconnected => "the engine stopped while starting",
+        RecvTimeoutError::Timeout => "the engine did not answer within 30 s",
+    }
+}
+
+fn query_value(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
 fn start_engine(app: &AppHandle) -> Result<(Child, u16, String), String> {
     let mut cmd = engine_command(app)?;
-    let log = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(data_dir().join("engine.log"))
-        .map_err(|e| e.to_string())?;
-    // Finder-launched apps get a bare PATH; add the usual engine folders so Stockfish / lc0 are found.
+    let log = open_log(&data_dir()).map_err(|e| e.to_string())?;
     let mut dirs = engine_dirs();
     if let Some(p) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&p));
     }
     let path = std::env::join_paths(dirs).map_err(|e| e.to_string())?;
-    // Windows: give the engine a console without a window, so neither it nor
-    // the Stockfish it starts (which shares that console) flashes one up.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd
         .arg("--parent-pipe")
@@ -122,14 +121,14 @@ fn start_engine(app: &AppHandle) -> Result<(Child, u16, String), String> {
             if first {
                 let _ = tx.send(line);
                 first = false;
-            } // keep draining so the pipe never fills
+            }
         }
     });
     let line = match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(l) => l,
-        Err(_) => {
+        Err(e) => {
             let _ = child.kill();
-            return Err("the engine did not answer within 30 s".into());
+            return Err(start_failure(e).into());
         }
     };
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -158,10 +157,7 @@ fn main() {
                         .build()?;
                 }
                 Err(e) => {
-                    let q: String = e
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("%{:02X}", c as u32 & 0xFF) })
-                        .collect();
+                    let q = query_value(&e);
                     WebviewWindowBuilder::new(app, "error", WebviewUrl::App(format!("index.html?err={q}").into()))
                         .title("Chess Review")
                         .inner_size(640.0, 420.0)
@@ -181,4 +177,36 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_engine_is_not_reported_as_a_slow_one() {
+        let (tx, rx) = mpsc::channel::<String>();
+        let silent = rx.recv_timeout(Duration::from_millis(1)).unwrap_err();
+        drop(tx);
+        let stopped = rx.recv_timeout(Duration::from_millis(1)).unwrap_err();
+        assert_eq!(start_failure(silent), "the engine did not answer within 30 s");
+        assert_eq!(start_failure(stopped), "the engine stopped while starting");
+    }
+
+    #[test]
+    fn the_last_log_survives_one_more_start() {
+        let dir = std::env::temp_dir().join(format!("chess-review-log-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+        for run in ["first", "second", "third"] {
+            std::io::Write::write_all(&mut open_log(&dir).unwrap(), run.as_bytes()).unwrap();
+        }
+        assert_eq!((read("engine.log"), read("engine.log.1")), ("third".into(), "second".into()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn accents_reach_the_error_page_as_utf8() {
+        assert_eq!(query_value("a b é’"), "a%20b%20%C3%A9%E2%80%99");
+    }
 }

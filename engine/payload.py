@@ -1,12 +1,3 @@
-"""
-Turns a classified GameReview into the JSON the UI renders.
-
-Everything the board needs (every position as a FEN, every engine line
-pre-expanded to FENs, labels, arrows) is computed here, so the JavaScript
-never generates moves - it only draws positions. Ported from the v2
-board_component.py; the HTML half of that file now lives in web/board.js.
-"""
-
 from __future__ import annotations
 
 from collections import Counter
@@ -16,16 +7,13 @@ from typing import Optional
 
 import chess
 
-from chess_analysis import (ANALYSIS_VERSION, GameReview, MoveReview, opening_name, summarize, time_control_parts,
-                            win_percent)
+from chess_analysis import (ANALYSIS_VERSION, GameReview, MoveReview, epd, mover_cp, opening_name, openings, summarize,
+                            time_control_parts, win_percent)
 
 NOTABLE = ("Inaccuracy", "Mistake", "Blunder")
 
 
 def maia_tags(m: MoveReview) -> list[str]:
-    """'Trainable' = a player at this level finds the right move often enough
-    that drilling it is realistic; 'Very human' = the move played is what most
-    players at this level play."""
     tags = []
     if m.maia_prob_best is not None and m.maia_prob_best >= 0.25:
         tags.append("Trainable")
@@ -53,18 +41,51 @@ def _line_fens(fen: str, sans: list[str], max_plies: int = 10) -> list[dict]:
     return out
 
 
+def _opening_at(fen: str) -> Optional[str]:
+    hit = openings().get(epd(fen))
+    return f"{hit[0]} {hit[1]}" if hit else None
+
+
+def position(board: chess.Board) -> dict:
+    moves = []
+    for mv in board.legal_moves:
+        san = board.san(mv)
+        board.push(mv)
+        moves.append({"uci": mv.uci(), "from": chess.square_name(mv.from_square), "to": chess.square_name(mv.to_square),
+                      "san": san, "promotion": bool(mv.promotion), "fen": board.fen(), "opening": _opening_at(board.fen())})
+        board.pop()
+    over = None
+    if board.is_checkmate():
+        over = "checkmate"
+    elif board.is_stalemate():
+        over = "stalemate"
+    elif board.is_insufficient_material() or board.can_claim_draw():
+        over = "draw"
+    return {"turn": "White" if board.turn else "Black", "moves": moves, "fen": board.fen(), "opening": _opening_at(board.fen()),
+            "check": board.is_check(), "game_over": over, "move_number": board.fullmove_number}
+
+
+def line_steps(board: chess.Board, ucis: list) -> list[dict]:
+    out = []
+    for u in ucis:
+        try:
+            mv = chess.Move.from_uci(u)
+        except ValueError:
+            break
+        if mv not in board.legal_moves:
+            break
+        san = board.san(mv)
+        board.push(mv)
+        out.append({"uci": u, "san": san, "fen": board.fen(), "opening": _opening_at(board.fen())})
+    return out
+
+
 def _eval_num_white(p) -> float:
-    """Eval after the move, White's point of view, in pawns, clamped to +-10."""
     sign = 1 if p.color == "White" else -1
-    if p.delivered_mate:
-        return 10.0 * sign
-    if p.mate_after is not None:
-        return 10.0 * sign * (1 if p.mate_after > 0 else -1)
-    return max(-10.0, min(10.0, (p.cp_after or 0) * sign / 100))
+    return mover_cp(p.cp_after or 0, p.mate_after) * sign / 100
 
 
 def _phase_of(m: MoveReview) -> str:
-    """The move's phase by Lichess's divider (set by classify_review)."""
     return m.game_phase or ("Opening" if m.move_type == "Opening" else "Endgame" if m.move_type == "Endgame" else "Middlegame")
 
 
@@ -100,19 +121,10 @@ def _side_summary(review: GameReview, opponent: bool) -> dict:
     return out
 
 
-# ---------------------------------------------------------------------------
-# Clock analysis, scaled to the time control
-# ---------------------------------------------------------------------------
-
-TYPICAL_MOVES = 40  # moves per player in a typical online game (global figure; your own median replaces it once you have enough games)
+TYPICAL_MOVES = 40
 
 
 def clock_limits(base: float, inc: float = 0, moves: float = TYPICAL_MOVES) -> dict:
-    """Thresholds from a per-move budget: the starting clock spread over a
-    typical game, plus the increment.
-      snap move   under 1/3 of the budget     (10+0: 5 s, 3+0: 1.5 s, 3+2: 2.2 s)
-      long think  over 3x the budget          (10+0: 45 s, 3+0: 13.5 s)
-      low clock   under 4x the budget left    (10+0: 60 s, 3+0: 18 s; at least 10 s)"""
     budget = base / max(1.0, moves) + inc
     return {"budget": budget, "quick": max(0.5, budget / 3), "long": budget * 3, "low": max(10.0, budget * 4)}
 
@@ -137,7 +149,7 @@ def _clock_side(ms: list[MoveReview], base: int, inc: int, lim: dict) -> Optiona
     fast = [m for m in timed if m.time_spent < quick]
     normal = [m for m in timed if quick <= m.time_spent <= long_]
     longs = [m for m in timed if m.time_spent > long_]
-    in_low = [m for m in timed if (m.clock_after or 0) + (m.time_spent or 0) < low]  # clock was already low before the move
+    in_low = [m for m in timed if (m.clock_after or 0) + (m.time_spent or 0) < low]
     longest = max(timed, key=lambda m: m.time_spent)
 
     def rate(xs):
@@ -167,7 +179,6 @@ def tc_label(base: int, inc: int) -> str:
 
 
 def clock_report(review: GameReview, expected_moves: Optional[float] = None, moves_source: str = "") -> Optional[dict]:
-    """Time use for both sides, judged against this game's time control."""
     base, inc = time_control_parts(review.time_control_raw)
     if not review.has_clocks or not base or review.time_control == "daily":
         return None
@@ -273,7 +284,6 @@ def _mover_eval(cp, mate) -> str:
 
 
 def game_story(review: GameReview, a: dict, b: Optional[dict], names: dict) -> str:
-    """One sentence on how the game went, from the result and the two summaries."""
     me = review.player_color
     opp = names["Black" if me == "White" else "White"]
     res = review.headers.get("Result", "*")
@@ -311,7 +321,6 @@ def game_story(review: GameReview, a: dict, b: Optional[dict], names: dict) -> s
 
 
 def summary_columns(review: GameReview) -> dict:
-    """The few numbers the Library list shows, cached next to the review."""
     s = summarize(review)
     o = summarize(review, opponent=True)
     sev = s["severity_counts"]

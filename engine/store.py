@@ -1,29 +1,15 @@
-"""
-The app's one SQLite file: ~/Library/Application Support/Chess Review/chess.sqlite
-(CHESS_REVIEW_DATA overrides the folder, for tests).
-
-  games     every game in the Library, analysed or not, with its PGN
-  reviews   the engine data for analysed games (all PlyData as JSON, so labels
-            can be recomputed with new thresholds without the engine), plus
-            a few cached numbers for the Library list
-  settings  key -> JSON value
-  meta      schema version, migration markers
-
-Game ids are stable across imports: 'chesscom:<id>' / 'lichess:<id>' when the
-PGN says where it came from, otherwise 'pgn:<hash of players, date, moves>'.
-Importing the same game twice is a no-op.
-"""
-
 from __future__ import annotations
 
 import contextlib
 import dataclasses
 import hashlib
 import json
+import math
 import zlib
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from typing import Optional
@@ -119,78 +105,129 @@ CREATE TABLE IF NOT EXISTS variations (    -- lines saved from the analysis boar
 """
 
 _lock = threading.RLock()
+_ready: set = set()
+
+
+def _module_schemas() -> list:
+    import convert, patterns, plan, study
+    return [study.ensure_schema, convert.ensure,
+            lambda con: con.execute(patterns.SCHEMA), lambda con: con.execute(plan.SCHEMA)]
+
+
+def _setup(con: sqlite3.Connection) -> None:
+    con.executescript(SCHEMA)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(reviews)")}
+    for col, typ in (("opp_accuracy", "REAL"), ("brilliant", "INTEGER"), ("great", "INTEGER"), ("version", "INTEGER")):
+        if col not in cols:
+            con.execute(f"ALTER TABLE reviews ADD COLUMN {col} {typ}")
+    pcols = {r[1] for r in con.execute("PRAGMA table_info(puzzles)")}
+    if "why" not in pcols:
+        con.execute("ALTER TABLE puzzles ADD COLUMN why TEXT")
+    con.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+    for ensure in _module_schemas():
+        ensure(con)
+    con.commit()
 
 
 def connect() -> sqlite3.Connection:
     con = sqlite3.connect(db_path(), timeout=10)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
-    con.executescript(SCHEMA)
-    cols = {r[1] for r in con.execute("PRAGMA table_info(reviews)")}
-    for col, typ in (("opp_accuracy", "REAL"), ("brilliant", "INTEGER"), ("great", "INTEGER"), ("version", "INTEGER")):
-        if col not in cols:  # added in v3 V2; older files get the column, filled on the next recompute
-            con.execute(f"ALTER TABLE reviews ADD COLUMN {col} {typ}")
-    pcols = {r[1] for r in con.execute("PRAGMA table_info(puzzles)")}
-    if "why" not in pcols:   # added after V4 shipped
-        con.execute("ALTER TABLE puzzles ADD COLUMN why TEXT")
-    con.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
     return con
 
 
 @contextlib.contextmanager
 def db():
-    """One short-lived connection: commit on success, always close."""
     with _lock:
         con = connect()
         try:
+            if db_path() not in _ready:
+                _setup(con)
+                _ready.add(db_path())
             yield con
             con.commit()
         finally:
             con.close()
 
 
-# ---------------------------------------------------------------------------
-# Settings
-# ---------------------------------------------------------------------------
-
 DEFAULT_SETTINGS = {
     "chesscom_user": "", "lichess_user": "",
-    "rating": 1200,              # your rating typed by hand: used when rating_auto is off, or before any game shows one
-    "rating_auto": True,         # V11: take your rating from your latest game of each time control (my_rating)
-    "rating_tc": "",             # V11: the time control whose rating counts where none is given ("" = the one you analyse most)
+    "rating": 1200,
+    "rating_auto": True,
+    "rating_tc": "",
     "theme": "mocha", "board": "green", "pieces": "cburnett", "sidebar_collapsed": False,
     "depth": 16, "threads": 2, "hash_mb": 256,
     "use_maia": True, "probe_threats": True,
     "stockfish_path": "", "lc0_path": "", "maia_dir": "", "book_path": "",
     "thresholds": dataclasses.asdict(Thresholds()),
     "export_lines": True, "export_comments": True,
-    # used from the Puzzles milestone on; stored now so the choice is kept
     "puzzles_per_day": 10, "puzzles_include_opponent": True,
-    # both sides are analysed, so both can be puzzles
-    "live_strength": "medium",   # analysis board engine: low | medium | high (depth, threads, time)
-    "drills_per_day": 10,        # (before Oct 4) per-move drills; replaced by new_lines_per_day
-    "new_lines_per_day": 3,      # opening study: new lines to learn a day; every due review comes on top
-    "learn_depth": 3,            # line length when you learn an opening: 1-5, 3 = recommended for your rating
-    "explorer_lookup": False,    # opening study: ask the Lichess explorer what's played at your level (network)
-    "explorer_token": "",        # a Lichess personal token; the explorer needs one since 2025
-    "coach_ollama": False,       # V7: let a local Ollama model put the coach's engine facts into words
-    "coach_model": "",           # which Ollama model (Settings lists the ones installed)
-    "puzzle_clock": False,       # V7 polish: a clock per puzzle, your per-move time for the game's time control
-    "puzzle_judgement": True,    # V7 polish: "one move or several?" before each puzzle
-    "convert_per_day": 3,        # V8: convert-the-win drills a day
-    "plan_minutes": None,        # V8: weekly study plan in minutes; None = not asked yet, 0 = off
-    "insights_include_maia": False,   # V10: count games played against Maia in Insights, opponents and the weekly note
-    "play_maia_band": None,      # V10: last Maia rating picked on Play (None = nearest your rating)
-    "play_clock": "none",        # V10: Play's clock: none | "base+inc" in minutes and seconds, e.g. "10+0"
-    "follow_palette": False,     # V11: take the app's colours from the Palette theme switcher (engine/palette.py)
-    "tips_seen": [],             # V11: screens whose first-visit note you dismissed (Settings > Appearance brings them back)
-    "restore_deleted": False,    # next Sync brings back games you deleted (then switches itself off)
-    # selective sync: games outside these are never downloaded
-    "sync_window": "all",        # all | 3m | 6m | 12m | 24m | since
-    "sync_since": "",            # YYYY-MM-DD, used when sync_window == "since"
-    "sync_tcs": [],              # [] = every time control; else any of bullet blitz rapid classical daily
-    "sync_opp_min": None, "sync_opp_max": None,   # opponent rating range (None = no limit)
+    "live_strength": "medium",
+    "drills_per_day": 10,
+    "new_lines_per_day": 3,
+    "learn_depth": 3,
+    "explorer_lookup": False,
+    "explorer_token": "",
+    "coach_ollama": False,
+    "coach_model": "",
+    "puzzle_clock": False,
+    "puzzle_judgement": True,
+    "convert_per_day": 3,
+    "plan_minutes": None,
+    "insights_include_maia": False,
+    "play_maia_band": None,
+    "play_clock": "none",
+    "follow_palette": False,
+    "tips_seen": [],
+    "restore_deleted": False,
+    "sync_window": "all",
+    "sync_since": "",
+    "sync_tcs": [],
+    "sync_opp_min": None, "sync_opp_max": None,
 }
+
+
+LIMITS = {"rating": (400, 3000), "depth": (8, 30), "threads": (1, 16), "hash_mb": (16, 4096), "puzzles_per_day": (1, 100),
+          "convert_per_day": (0, 30), "new_lines_per_day": (0, 50), "learn_depth": (1, 5), "plan_minutes": (0, 3000)}
+
+
+def _fits(v, like):
+    if like is None:
+        return (None, True) if v is None else _fits(v, 0)
+    number = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if isinstance(like, bool):
+        ok = isinstance(v, bool)
+    elif isinstance(like, int):
+        ok, v = number and v == int(v), int(v) if number and v == int(v) else v
+    elif isinstance(like, float):
+        ok = number
+    elif isinstance(like, str):
+        ok = isinstance(v, str)
+    elif isinstance(like, list):
+        ok = isinstance(v, list) and all(isinstance(x, str) for x in v)
+    else:
+        fit = {k: _fits(x, like[k]) for k, x in v.items() if k in like} if isinstance(v, dict) else None
+        ok = fit is not None and all(f[1] for f in fit.values())
+        v = {k: f[0] for k, f in fit.items()} if ok else v
+    return v, ok
+
+
+def clean_settings(changes: dict) -> dict:
+    out = {}
+    for k, v in (changes if isinstance(changes, dict) else {}).items():
+        if k not in DEFAULT_SETTINGS:
+            continue
+        v, ok = _fits(v, DEFAULT_SETTINGS[k])
+        lo, hi = LIMITS.get(k, (None, None))
+        if ok and lo is not None and v is not None and not lo <= v <= hi:
+            raise ValueError(f"{k} must be from {lo} to {hi}")
+        if not ok:
+            raise ValueError(f"{k} can't be {json.dumps(v)[:40]}")
+        out[k] = v
+    return out
+
+
+_logged: set = set()
 
 
 def get_settings() -> dict:
@@ -199,9 +236,15 @@ def get_settings() -> dict:
     s = json.loads(json.dumps(DEFAULT_SETTINGS))
     for r in rows:
         try:
-            s[r["key"]] = json.loads(r["value"])
+            v = json.loads(r["value"])
         except ValueError:
-            pass
+            continue
+        if r["key"] in DEFAULT_SETTINGS and not _fits(v, DEFAULT_SETTINGS[r["key"]])[1]:
+            if r["key"] not in _logged:
+                _logged.add(r["key"])
+                print(f"settings: ignoring the stored {r['key']} = {r['value'][:60]}", file=sys.stderr)
+            continue
+        s[r["key"]] = v
     th = dataclasses.asdict(Thresholds())
     th.update({k: v for k, v in (s.get("thresholds") or {}).items() if k in th})
     s["thresholds"] = th
@@ -209,29 +252,21 @@ def get_settings() -> dict:
 
 
 def set_settings(changes: dict) -> dict:
-    allowed = set(DEFAULT_SETTINGS)
+    changes = clean_settings(changes)
     old = get_settings()
     with db() as con:
         for k, v in changes.items():
-            if k in allowed:
-                con.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (k, json.dumps(v)))
+            con.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (k, json.dumps(v)))
     new = get_settings()
     if new["thresholds"] != old["thresholds"]:
         recompute_all(thresholds_from(new))
     return new
 
 
-# ---------------------------------------------------------------------------
-# V11: your rating, from your own games
-# ---------------------------------------------------------------------------
-
 TC_ORDER = ["bullet", "blitz", "rapid", "classical", "daily"]
 
 
 def my_ratings() -> dict:
-    """{time control: {"elo", "at", "site", "games"}}: your rating in your latest game of each
-    time control. Per time control only the site where you play it most counts (chess.com and
-    Lichess ratings differ); games against Maia don't count (their rating is the setting)."""
     out: dict = {}
     with db() as con:
         rows = con.execute(
@@ -247,14 +282,12 @@ def my_ratings() -> dict:
         for r in rs:
             counts[r["source"]] = counts.get(r["source"], 0) + 1
         site = max(counts, key=counts.get)
-        last = next(r for r in rs if r["source"] == site)        # rows are newest first
+        last = next(r for r in rs if r["source"] == site)
         out[tc] = {"elo": int(last["elo"]), "at": (last["played_at"] or "")[:10], "site": site, "games": counts[site]}
     return out
 
 
 def main_tc(ratings: Optional[dict] = None, settings: Optional[dict] = None) -> Optional[str]:
-    """The time control whose rating counts where a game doesn't say: the setting, else the one
-    you analyse most, else the one you play most."""
     s = settings or get_settings()
     ratings = my_ratings() if ratings is None else ratings
     if s.get("rating_tc") in ratings:
@@ -269,8 +302,6 @@ def main_tc(ratings: Optional[dict] = None, settings: Optional[dict] = None) -> 
 
 
 def my_rating(tc: Optional[str] = None, settings: Optional[dict] = None) -> int:
-    """Your rating for a time control (or your main one), from your games when rating_auto is on;
-    the typed rating otherwise, or when no game shows one."""
     s = settings or get_settings()
     manual = int(s.get("rating") or 1200)
     if not s.get("rating_auto", True):
@@ -295,11 +326,7 @@ def set_meta(key: str, value: str) -> None:
         con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
 
 
-# ---------------------------------------------------------------------------
-# Games
-# ---------------------------------------------------------------------------
-
-def _int(v) -> Optional[int]:
+def to_int(v) -> Optional[int]:
     try:
         return int(v)
     except (TypeError, ValueError):
@@ -307,7 +334,6 @@ def _int(v) -> Optional[int]:
 
 
 def source_of(headers: dict) -> tuple[str, Optional[str], Optional[str]]:
-    """(source, source id, url) from a PGN's Link / Site headers."""
     for key in ("Link", "Site"):
         v = headers.get(key, "") or ""
         m = CHESSCOM_RE.search(v)
@@ -319,7 +345,7 @@ def source_of(headers: dict) -> tuple[str, Optional[str], Optional[str]]:
     return "pgn", None, None
 
 
-def _played_at(h: dict) -> str:
+def played_at(h: dict) -> str:
     d = h.get("UTCDate") or h.get("Date") or ""
     t = h.get("UTCTime") or h.get("StartTime") or ""
     if not re.match(r"^\d{4}\.\d{2}\.\d{2}$", d):
@@ -355,12 +381,11 @@ def usernames(settings: dict) -> list[str]:
 
 
 def add_game(game: chess.pgn.Game, settings: dict, con: Optional[sqlite3.Connection] = None) -> tuple[str, bool]:
-    """Stores one parsed game. Returns (id, newly_added)."""
     h = dict(game.headers)
     gid = game_id_for(game)
     src, _, url = source_of(h)
     eco, opening = h.get("ECO", ""), h.get("Opening", "")
-    if not opening:  # chess.com and pasted games: name it from the Lichess opening list
+    if not opening:
         b, hit = game.board(), None
         for k, mv in enumerate(game.mainline_moves()):
             if k >= 40:
@@ -371,27 +396,32 @@ def add_game(game: chess.pgn.Game, settings: dict, con: Optional[sqlite3.Connect
             eco, opening = hit
     exporter = chess.pgn.StringExporter(headers=True, variations=False, comments=True)
     pgn = game.accept(exporter)
-    row = (gid, src, url, time.time(), _played_at(h), h.get("White", ""), h.get("Black", ""),
-           _int(h.get("WhiteElo")), _int(h.get("BlackElo")), h.get("Result", "*"),
+    row = (gid, src, url, time.time(), played_at(h), h.get("White", ""), h.get("Black", ""),
+           to_int(h.get("WhiteElo")), to_int(h.get("BlackElo")), h.get("Result", "*"),
            h.get("TimeControl", ""), time_control_category(h.get("TimeControl", "")),
            eco, opening, player_color_for(h, usernames(settings)),
            len(list(game.mainline_moves())), pgn)
-    own = con is None
-    con = con or connect()
-    try:
-        with _lock:
-            cur = con.execute("INSERT OR IGNORE INTO games (id, source, url, imported_at, played_at, white, black, white_elo, black_elo, "
-                              "result, time_control, tc_category, eco, opening, player_color, n_plies, pgn) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
-            added = cur.rowcount == 1
-            if own:
-                con.commit()
-    finally:
-        if own:
-            con.close()
-    return gid, added
+    if con is None:
+        with db() as con:
+            return add_game(game, settings, con)
+    cur = con.execute("INSERT OR IGNORE INTO games (id, source, url, imported_at, played_at, white, black, white_elo, black_elo, "
+                      "result, time_control, tc_category, eco, opening, player_color, n_plies, pgn) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+    return gid, cur.rowcount == 1
 
 
-def _game_row(r: sqlite3.Row) -> dict:
+def outcome_of(result: Optional[str], me: str) -> str:
+    if result == "1/2-1/2":
+        return "draw"
+    if result not in ("1-0", "0-1"):
+        return "unknown"
+    return "win" if (result == "1-0") == (me == "White") else "loss"
+
+
+def score_of(outcome: str, unknown: Optional[float] = None) -> Optional[float]:
+    return {"win": 1.0, "draw": 0.5, "loss": 0.0}.get(outcome, unknown)
+
+
+def game_row(r: sqlite3.Row) -> dict:
     d = dict(r)
     d.pop("pgn", None)
     d.pop("review_json", None)
@@ -404,10 +434,7 @@ def _game_row(r: sqlite3.Row) -> dict:
         d["opponent"] = d["black"] if me == "White" else d["white"]
         d["my_elo"] = d["white_elo"] if me == "White" else d["black_elo"]
         d["opp_elo"] = d["black_elo"] if me == "White" else d["white_elo"]
-        res = d.get("result") or "*"
-        d["outcome"] = ("draw" if res == "1/2-1/2" else
-                        "win" if (res == "1-0") == (me == "White") and res in ("1-0", "0-1") else
-                        "loss" if res in ("1-0", "0-1") else "unknown")
+        d["outcome"] = outcome_of(d.get("result"), me)
     else:
         d["opponent"] = None
         d["outcome"] = "unknown"
@@ -427,17 +454,15 @@ BOT_SOURCE = "maia"
 
 
 def maia_counted() -> bool:
-    """Games against Maia are training, not your record: Insights leave them out unless this setting is on."""
     return bool(get_settings().get("insights_include_maia"))
 
 
 def list_games(record_only: bool = False) -> list[dict]:
-    """Every Library game, newest first. record_only: leave out games against Maia (unless counted)."""
     skip = record_only and not maia_counted()
     with db() as con:
         rows = con.execute(LIST_SQL + (" WHERE g.source != 'maia'" if skip else "")
                            + " ORDER BY CASE WHEN g.played_at = '' THEN 1 ELSE 0 END, g.played_at DESC, g.imported_at DESC").fetchall()
-    return [_game_row(r) for r in rows]
+    return [game_row(r) for r in rows]
 
 
 def get_game(gid: str) -> Optional[dict]:
@@ -446,7 +471,7 @@ def get_game(gid: str) -> Optional[dict]:
         pgn = con.execute("SELECT pgn FROM games WHERE id = ?", (gid,)).fetchone()
     if not r:
         return None
-    d = _game_row(r)
+    d = game_row(r)
     d["pgn"] = pgn["pgn"]
     return d
 
@@ -461,8 +486,6 @@ MIN_GAMES_FOR_MEDIAN = 30
 
 
 def typical_moves(tc_category: str) -> tuple[Optional[float], int]:
-    """Your median game length (moves per player) in this time control, from
-    the Library, once there are enough games; else (None, count)."""
     with db() as con:
         rows = [r[0] for r in con.execute("SELECT n_plies FROM games WHERE tc_category = ? AND n_plies >= 10", (tc_category,)).fetchall()]
     if len(rows) < MIN_GAMES_FOR_MEDIAN:
@@ -479,44 +502,31 @@ def save_retry(game_id: Optional[str], ply: Optional[int], fen: str, uci: str, l
                     (game_id, ply, fen, uci, label, pp, int(solved), int(gave_up), time.time()))
 
 
-def retries_for(game_id: str) -> list[dict]:
-    with db() as con:
-        rows = con.execute("SELECT ply, uci, label, solved, gave_up, at FROM retries WHERE game_id = ? ORDER BY at", (game_id,)).fetchall()
-    return [dict(r) for r in rows]
-
-
 def set_player_color(gid: str, color: Optional[str]) -> None:
     with db() as con:
         con.execute("UPDATE games SET player_color = ? WHERE id = ?", (color, gid))
 
 
+GAME_TABLES = [("reviews", "game_id"), ("puzzles", "game_id"), ("puzzle_scan", "game_id"), ("retries", "game_id"),
+               ("op_games", "game_id"), ("game_notes", "game_id"), ("game_tags", "game_id"),
+               ("convert_drills", "game_id"), ("convert_scan", "game_id"), ("pattern_cases", "game_id")]
+
+
 def delete_games(ids: list[str], remember: bool = True) -> int:
-    """Deletes games with everything built from them. remember: Sync won't bring them back."""
     n = 0
     now = time.time()
     with db() as con:
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             q = ",".join("?" * len(chunk))
-            try:
-                con.execute(f"DELETE FROM op_moves WHERE g IN (SELECT okey FROM games WHERE id IN ({q}))", chunk)
-            except sqlite3.OperationalError:
-                pass
-            for t, col in (("reviews", "game_id"), ("puzzles", "game_id"), ("puzzle_scan", "game_id"), ("retries", "game_id"),
-                           ("op_games", "game_id"), ("game_notes", "game_id"), ("game_tags", "game_id")):
-                try:
-                    con.execute(f"DELETE FROM {t} WHERE {col} IN ({q})", chunk)
-                except sqlite3.OperationalError:
-                    pass
+            con.execute(f"DELETE FROM op_moves WHERE g IN (SELECT okey FROM games WHERE id IN ({q}))", chunk)
+            for t, col in GAME_TABLES:
+                con.execute(f"DELETE FROM {t} WHERE {col} IN ({q})", chunk)
             n += con.execute(f"DELETE FROM games WHERE id IN ({q})", chunk).rowcount
             if remember:
                 con.executemany("INSERT OR REPLACE INTO deleted_games VALUES (?, ?)", [(g, now) for g in chunk])
     return n
 
-
-# ---------------------------------------------------------------------------
-# V7: notes and tags
-# ---------------------------------------------------------------------------
 
 def _clean_tag(t: str) -> str:
     return re.sub(r"\s+", " ", (t or "").strip().lower())[:32]
@@ -552,7 +562,6 @@ def all_tags() -> list:
 
 
 def search_notes(words: list) -> set:
-    """Game ids whose notes contain every word."""
     if not words:
         return set()
     with db() as con:
@@ -571,7 +580,6 @@ def forget_deleted() -> int:
 
 
 def vacuum() -> None:
-    """Gives the space of deleted rows back to the disk."""
     with _lock:
         con = sqlite3.connect(db_path(), timeout=30)
         try:
@@ -593,7 +601,6 @@ def storage() -> dict:
 
 
 def compress_old_reviews() -> int:
-    """One-off: store reviews saved as plain text compressed."""
     n = 0
     with db() as con:
         for r in con.execute("SELECT game_id, review_json FROM reviews WHERE typeof(review_json) = 'text'").fetchall():
@@ -612,7 +619,6 @@ def count_games() -> int:
 
 
 def fill_player_colors(settings: dict) -> int:
-    """After the usernames change: work out 'my side' for games that lack it."""
     names = usernames(settings)
     n = 0
     with db() as con:
@@ -623,10 +629,6 @@ def fill_player_colors(settings: dict) -> int:
                 n += 1
     return n
 
-
-# ---------------------------------------------------------------------------
-# Reviews
-# ---------------------------------------------------------------------------
 
 def review_to_json(review: GameReview) -> str:
     return json.dumps({
@@ -639,15 +641,14 @@ def review_to_json(review: GameReview) -> str:
     })
 
 
-def _unpack(s) -> str:
-    """Reviews are stored zlib-compressed (about 9x smaller); old rows are plain JSON text."""
+def unpack(s) -> str:
     if isinstance(s, (bytes, memoryview)):
         return zlib.decompress(bytes(s)).decode("utf-8")
     return s
 
 
 def review_from_json(s, thresholds: Thresholds) -> GameReview:
-    d = json.loads(_unpack(s))
+    d = json.loads(unpack(s))
     fields = {f.name for f in dataclasses.fields(PlyData)}
     raw = [PlyData(**{k: v for k, v in p.items() if k in fields}) for p in d["raw"]]
     review = GameReview(
@@ -665,19 +666,13 @@ def save_review(gid: str, review: GameReview, con: Optional[sqlite3.Connection] 
     row = (gid, analysed_at or time.time(), review.player_color, review.depth, review.engine_name, int(review.maia_used),
            zlib.compress(review_to_json(review).encode("utf-8"), 6), c["accuracy"], c["blunders"], c["mistakes"], c["inaccuracies"], c["missed"],
            c["opp_accuracy"], c["brilliant"], c["great"], review.analysis_version)
-    own = con is None
-    con = con or connect()
-    try:
-        with _lock:
-            con.execute("INSERT OR REPLACE INTO reviews (game_id, analysed_at, player_color, depth, engine, maia_used, review_json, "
-                        "accuracy, blunders, mistakes, inaccuracies, missed, opp_accuracy, brilliant, great, version) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
-            con.execute("UPDATE games SET player_color = ? WHERE id = ?", (review.player_color, gid))
-            if own:
-                con.commit()
-    finally:
-        if own:
-            con.close()
+    if con is None:
+        with db() as con:
+            return save_review(gid, review, con, analysed_at)
+    con.execute("INSERT OR REPLACE INTO reviews (game_id, analysed_at, player_color, depth, engine, maia_used, review_json, "
+                "accuracy, blunders, mistakes, inaccuracies, missed, opp_accuracy, brilliant, great, version) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+    con.execute("UPDATE games SET player_color = ? WHERE id = ?", (review.player_color, gid))
 
 
 def load_review(gid: str, thresholds: Thresholds) -> Optional[GameReview]:
@@ -687,22 +682,22 @@ def load_review(gid: str, thresholds: Thresholds) -> Optional[GameReview]:
 
 
 def all_reviews(thresholds: Thresholds, record_only: bool = False) -> list[dict]:
-    """Every analysed game, oldest first: {id, game (row), review}. record_only: as in list_games."""
     skip = record_only and not maia_counted()
     with db() as con:
         rows = con.execute(LIST_SQL + " WHERE r.game_id IS NOT NULL" + (" AND g.source != 'maia'" if skip else "")
                            + " ORDER BY g.played_at, g.imported_at").fetchall()
-        js = {r["game_id"]: r["review_json"] for r in con.execute("SELECT game_id, review_json FROM reviews").fetchall()}
+        js = dict(con.execute("SELECT r.game_id, r.review_json FROM reviews r JOIN games g ON g.id = r.game_id"
+                              + (" WHERE g.source != 'maia'" if skip else "")).fetchall())
     out = []
     for r in rows:
         try:
-            out.append({"id": r["id"], "game": _game_row(r), "review": review_from_json(js[r["id"]], thresholds)})
+            out.append({"id": r["id"], "game": game_row(r), "review": review_from_json(js[r["id"]], thresholds)})
         except Exception:
             continue
     return out
 
 
-GRADING_VERSION = "5"   # bump when labels change (3: chess.com bands 5/10/20, exchange-count Brilliant, turns-the-game Great; 4: Brilliant by capture search + avoidable; 5: phases and Opening/Endgame types by Lichess's divider)
+GRADING_VERSION = "5"
 
 
 def refresh_grading() -> int:
@@ -714,7 +709,6 @@ def refresh_grading() -> int:
 
 
 def recompute_all(thresholds: Thresholds) -> int:
-    """New thresholds: refresh the cached Library numbers (no engine needed)."""
     n = 0
     with db() as con:
         for r in con.execute("SELECT game_id, review_json FROM reviews").fetchall():

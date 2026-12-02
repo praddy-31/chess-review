@@ -1,31 +1,3 @@
-"""
-Puzzles from your own analysed games (V4), with spaced repetition.
-
-Where they come from (no engine needed - everything is in the stored reviews):
-  mine  - a position where you made a mistake or blunder, or missed a chance:
-          find the move you should have played.
-  opp   - the position right after your opponent's mistake or blunder: find
-          the move that punishes it (whether or not you found it in the game).
-  retry - a "retry this move" you didn't solve comes back as a puzzle at once.
-
-Two kinds:
-  tactic  - the best move is at least CLEAR_GAP points of win chance better
-            than the second best (MultiPV 2): one answer to find. A forced
-            mate in up to MAX_MATE is always one answer unless the second
-            best mates just as fast (win chance tops out near 100%, so a gap
-            would call "mate in 1 vs +6" two fine moves); only an equally
-            fast mate counts as another solution.
-  better  - your own error where several moves were fine: find any move that
-            is within 3 points of the best (graded by the engine).
-Punish-their-error puzzles are tactics only (otherwise almost any move "keeps
-the advantage"). The solution follows the engine's line: your
-move, their reply, and more of your moves while they keep forcing (capture,
-check, promotion), up to MAX_SOLVER_MOVES. Mates are played out to the end.
-
-Scheduling (a small SM-2): solved without hints -> the gap grows (1, 3, then
-x ease days); solved with hints -> a short gap; failed -> back tomorrow.
-"""
-
 from __future__ import annotations
 
 import datetime as _dt
@@ -35,30 +7,31 @@ from typing import Optional
 
 import chess
 
+import dates
 import store
-from chess_analysis import Thresholds, win_percent
+from chess_analysis import Thresholds, mover_cp, win_percent
 
 CLEAR_GAP = 10.0
 MAX_SOLVER_MOVES = 3
 MAX_MATE = 4
-SCAN_VERSION = "3"   # 2: explanations (why) for after the puzzle; 3: forced mates are one-answer puzzles
+SCAN_VERSION = "3"
 ERRORS = ("Mistake", "Blunder")
 
 
-def today() -> str:
-    return _dt.date.today().isoformat()
+def sm2(row, passed: bool, first: int, second: int) -> tuple[float, float, int, int]:
+    interval, ease, reps, lapses = row["interval"], row["ease"], row["reps"], row["lapses"]
+    if passed:
+        reps += 1
+        interval = first if reps == 1 else second if reps == 2 else interval * ease
+        return interval, min(3.0, ease + 0.1), reps, lapses
+    return 1.0, max(1.3, ease - 0.2), 0, lapses + 1
 
 
-def _add_days(day: str, n: float) -> str:
-    return (_dt.date.fromisoformat(day) + _dt.timedelta(days=max(1, round(n)))).isoformat()
+def due_after(day: str, interval: float) -> str:
+    return (_dt.date.fromisoformat(day) + _dt.timedelta(days=max(1, round(interval)))).isoformat()
 
-
-# ---------------------------------------------------------------------------
-# building puzzles from a review
-# ---------------------------------------------------------------------------
 
 def _solution(fen: str, sans: list[str], mate_in: Optional[int]) -> tuple[list[str], list[str]]:
-    """UCI + SAN of the puzzle line from the engine's best line."""
     b = chess.Board(fen)
     ucis, out_san = [], []
     moves = []
@@ -76,7 +49,6 @@ def _solution(fen: str, sans: list[str], mate_in: Optional[int]) -> tuple[list[s
     else:
         keep = 1
         solver = 1
-        # extend with (reply, next solver move) while that next move is forcing
         while solver < MAX_SOLVER_MOVES and keep + 2 <= len(moves) and moves[keep + 1][2]:
             keep += 2
             solver += 1
@@ -122,7 +94,6 @@ def _evs(cp, mate) -> str:
 
 
 def _why(p, source: str, opp_move=None) -> dict:
-    """What the puzzle's answer does and what the game move allowed, in a line each."""
     from motifs import analyse_line
     line = _uci_line(p.fen_before, p.best_line_san)
     out = {"line": line, "best": "", "played": None}
@@ -138,7 +109,7 @@ def _why(p, source: str, opp_move=None) -> dict:
         out["best"] = f"{first} {r['phrase']}."
     else:
         ev = _evs(p.cp_before, p.mate_before)
-        v = 99 if (p.mate_before or 0) > 0 else -99 if p.mate_before is not None else (p.cp_before or 0) / 100
+        v = mover_cp(p.cp_before or 0, p.mate_before) / 100
         word = ("wins" if v >= 3 else "keeps a clear edge" if v >= 1 else "keeps it level" if v > -1 else "is the best defence")
         out["best"] = f"{first} {word} ({ev} for you)."
     out["motif_best"] = r.get("motif")
@@ -170,20 +141,18 @@ def _why(p, source: str, opp_move=None) -> dict:
 
 
 def _candidate(p, m, source: str, gid: str, before=None) -> Optional[dict]:
-    """A puzzle at ply p (PlyData) / m (MoveReview), or None if it isn't clear."""
     if not p.best_line_san or not p.best_uci:
         return None
     if p.second_cp is None and p.second_mate is None:
-        return None              # one legal move, or an old review without MultiPV
+        return None
     if source == "mine" and p.played_uci == p.best_uci:
-        return None              # you found it in the game: nothing to practise
+        return None
     best_win = win_percent(p.cp_before, p.mate_before)
     gap = best_win - win_percent(p.second_cp, p.second_mate)
     if best_win < 40:
-        return None              # the best move still loses: nothing to find
+        return None
     mate_in = p.mate_before if (p.mate_before or 0) > 0 else None
     if mate_in is not None and mate_in <= MAX_MATE:
-        # win chance saturates at mate: compare the mates themselves
         kind = "better" if p.second_mate is not None and p.second_mate == mate_in else "tactic"
     else:
         kind = "tactic" if gap >= CLEAR_GAP else "better"
@@ -206,7 +175,6 @@ def _candidate(p, m, source: str, gid: str, before=None) -> Optional[dict]:
 
 
 def from_review(gid: str, rv) -> list[dict]:
-    """All puzzle candidates in one game, yours and the punish-their-error ones."""
     by_ply = {p.ply: p for p in rv.raw}
     mv = {m.ply: m for m in rv.moves + rv.opp_moves}
     out = []
@@ -222,7 +190,7 @@ def from_review(gid: str, rv) -> list[dict]:
         if nxt is None or nxt.ply not in mv:
             continue
         c = _candidate(nxt, mv[nxt.ply], "opp", gid, by_ply.get(o.ply))
-        if c:   # describe it by their error, the thing you punish
+        if c:
             c["severity"], c["played_san"] = o.severity, f"{o.move_number}{'.' if o.color == 'White' else '...'}{o.played_san}"
             c["why"] = _why(nxt, "opp", c["played_san"])
         if c and not any(x["id"] == c["id"] for x in out):
@@ -231,17 +199,14 @@ def from_review(gid: str, rv) -> list[dict]:
 
 
 def scan(force: bool = False) -> int:
-    """Add puzzles from reviews not scanned yet (or analysed again). Returns how many were added."""
     t = store.thresholds_from(store.get_settings())
     added = 0
     with store.db() as con:
         have = {r[0]: r[1] for r in con.execute("SELECT game_id, version FROM puzzle_scan")}
         if any(str(v).startswith("2:") for v in have.values()):
-            # the old rule called every forced mate "several moves are fine", so "one move or several?" was
-            # scored against the wrong answer: start that score again with the rescan
             con.execute("DELETE FROM meta WHERE key = 'puzzle_judgement'")
         todo = [r[0] for r in con.execute("SELECT game_id, analysed_at FROM reviews").fetchall()
-                if force or have.get(r[0]) != f"{SCAN_VERSION}:{r[1]}"]    # compared in Python: SQLite prints REALs differently
+                if force or have.get(r[0]) != f"{SCAN_VERSION}:{r[1]}"]
         rows = []
         for i in range(0, len(todo), 500):
             chunk = todo[i:i + 500]
@@ -262,13 +227,12 @@ def scan(force: bool = False) -> int:
                     (c["id"], c["game_id"], c["ply"], c["fen"], c["color"], c["prev_fen"], c["last_uci"], c["source"], c["kind"], json.dumps(c["solution"]),
                      json.dumps(c["solution_san"]), c["motif"], c["severity"], c["played_san"], c["label"], c["win_gap"], now,
                      json.dumps(c["why"])))
-                if cur.rowcount == 0:   # re-analysed: refresh the line, keep the schedule
+                if cur.rowcount == 0:
                     con.execute("UPDATE puzzles SET fen=?, kind=?, solution=?, solution_san=?, motif=?, severity=?, win_gap=?,"
                                 " why=?, prev_fen=?, last_uci=?, played_san=? WHERE id=?",
                                 (c["fen"], c["kind"], json.dumps(c["solution"]), json.dumps(c["solution_san"]), c["motif"], c["severity"],
                                  c["win_gap"], json.dumps(c["why"]), c["prev_fen"], c["last_uci"], c["played_san"], c["id"]))
                 added += cur.rowcount
-            # positions that no longer qualify (new rules, re-analysis) go, unless you've already seen them
             keep = [c["id"] for c in cands]
             con.execute(f"DELETE FROM puzzles WHERE game_id = ? AND due IS NULL AND last_result IS NULL"
                         f"{' AND id NOT IN (' + ','.join('?' * len(keep)) + ')' if keep else ''}", (r["game_id"], *keep))
@@ -278,7 +242,6 @@ def scan(force: bool = False) -> int:
 
 
 def _mark_retries() -> None:
-    """Failed or given-up retries: that puzzle is due today if it is still new."""
     with store.db() as con:
         rows = con.execute(
             "SELECT game_id, ply, MAX(solved) AS ok FROM retries WHERE game_id IS NOT NULL GROUP BY game_id, ply").fetchall()
@@ -286,18 +249,8 @@ def _mark_retries() -> None:
             if r["ok"]:
                 continue
             con.execute("UPDATE puzzles SET from_retry = 1, due = COALESCE(due, ?) WHERE id = ? AND from_retry = 0",
-                        (today(), f"{r['game_id']}:{r['ply']}"))
+                        (dates.today(), f"{r['game_id']}:{r['ply']}"))
 
-
-def forget_game(gid: str) -> None:
-    with store.db() as con:
-        con.execute("DELETE FROM puzzles WHERE game_id = ?", (gid,))
-        con.execute("DELETE FROM puzzle_scan WHERE game_id = ?", (gid,))
-
-
-# ---------------------------------------------------------------------------
-# the daily queue and the schedule
-# ---------------------------------------------------------------------------
 
 def _row(r) -> dict:
     d = dict(r)
@@ -317,11 +270,10 @@ def _games(con, ids: set) -> dict:
 
 
 def queue(motif: str = "", more: bool = False, kind: str = "", ids: Optional[list] = None) -> dict:
-    """ids: practise exactly these puzzles (a recurring-mistake set), whatever their schedule."""
     s = store.get_settings()
     per_day = max(1, int(s.get("puzzles_per_day", 10) or 10))
     with_opp = bool(s.get("puzzles_include_opponent", True))
-    day = today()
+    day = dates.today()
     where, args = ["1"], []
     if not with_opp:
         where.append("(source = 'mine' OR from_retry = 1)")
@@ -345,13 +297,11 @@ def queue(motif: str = "", more: bool = False, kind: str = "", ids: Optional[lis
         motifs = {r[0]: r[1] for r in con.execute(
             "SELECT motif, COUNT(*) FROM puzzles" + ("" if with_opp else " WHERE source = 'mine' OR from_retry = 1")
             + " GROUP BY motif ORDER BY COUNT(*) DESC")}
-        if ids:     # a practice set: everything in it, solved today or not
+        if ids:
             due = [_row(r) for r in con.execute(f"SELECT * FROM puzzles WHERE {w} ORDER BY game_id, ply", tuple(args))]
             new = []
         due = [p for p in due if p["id"] not in done_ids or ids]
         new = [p for p in new if p["id"] not in done_ids]
-        # new ones: take turns between games (newest first), so two puzzles in a
-        # row are not the same position one move apart
         buckets: dict = {}
         for p in new:
             buckets.setdefault(p["game_id"], []).append(p)
@@ -375,7 +325,7 @@ def queue(motif: str = "", more: bool = False, kind: str = "", ids: Optional[lis
             try:
                 base, _, inc = tc.partition("+")
                 mine = max(1, (len(p["solution"]) + 1) // 2)
-                p["budget"] = round(clock_limits(float(base), float(inc or 0))["budget"] * mine, 1)   # your moves x your per-move time
+                p["budget"] = round(clock_limits(float(base), float(inc or 0))["budget"] * mine, 1)
             except ValueError:
                 pass
         mine_col = g.get("player_color")
@@ -394,9 +344,9 @@ def queue(motif: str = "", more: bool = False, kind: str = "", ids: Optional[lis
 def _streak() -> int:
     with store.db() as con:
         days = {r[0] for r in con.execute("SELECT DISTINCT day FROM puzzle_log")}
-    d = _dt.date.today()
+    d = dates.today_date()
     if d.isoformat() not in days:
-        d -= _dt.timedelta(days=1)   # today not started yet: the streak still counts up to yesterday
+        d -= _dt.timedelta(days=1)
     n = 0
     while d.isoformat() in days:
         n += 1
@@ -405,8 +355,6 @@ def _streak() -> int:
 
 
 def record(pid: str, result: str, hints: int = 0, judged: Optional[bool] = None) -> dict:
-    """result: 'solved' | 'failed' | 'slow' (solved, but over the clock: comes back sooner, like a hint).
-    hints: 0-3 (piece, square, answer). judged: your 'one move or several?' guess was right (None = not asked)."""
     if result not in ("solved", "failed", "slow"):
         raise ValueError("result must be solved, failed or slow")
     if judged is not None:
@@ -415,43 +363,23 @@ def record(pid: str, result: str, hints: int = 0, judged: Optional[bool] = None)
         j["right"] += bool(judged)
         store.set_meta("puzzle_judgement", json.dumps(j))
     if result == "slow":
-        result, hints = "solved", max(hints, 1)          # scheduled like a solve with a hint
-    day = today()
+        result, hints = "solved", max(hints, 1)
+    day = dates.today()
     with store.db() as con:
         r = con.execute("SELECT * FROM puzzles WHERE id = ?", (pid,)).fetchone()
         if r is None:
             raise KeyError(pid)
-        interval, ease, reps, lapses = r["interval"], r["ease"], r["reps"], r["lapses"]
-        if result == "solved" and hints == 0:
-            reps += 1
-            interval = 1 if reps == 1 else 3 if reps == 2 else interval * ease
-            ease = min(3.0, ease + 0.1)
-        elif result == "solved":           # with hints: seen again soon
-            reps = max(1, reps)
-            interval = max(1.0, min(interval, 3.0))
-            ease = max(1.3, ease - 0.15)
+        if result == "solved" and hints:
+            interval, ease = max(1.0, min(r["interval"], 3.0)), max(1.3, r["ease"] - 0.15)
+            reps, lapses = max(1, r["reps"]), r["lapses"]
         else:
-            reps, lapses = 0, lapses + 1
-            interval = 1.0
-            ease = max(1.3, ease - 0.2)
-        due = _add_days(day, interval)
+            interval, ease, reps, lapses = sm2(r, result == "solved", 1, 3)
+        due = due_after(day, interval)
         con.execute("UPDATE puzzles SET interval=?, ease=?, reps=?, lapses=?, due=?, last_result=?, last_at=? WHERE id=?",
                     (interval, ease, reps, lapses, due, result, time.time(), pid))
         con.execute("INSERT INTO puzzle_log VALUES (?,?,?,?,?)", (pid, day, result, hints, time.time()))
     return {"id": pid, "due": due, "interval": round(interval, 1), "result": result}
 
-
-def stats() -> dict:
-    with store.db() as con:
-        r = con.execute("SELECT COUNT(*) n, SUM(due IS NULL) new, SUM(reps >= 3) learned FROM puzzles").fetchone()
-        log = con.execute("SELECT COUNT(*) n, SUM(result = 'solved' AND hints = 0) clean FROM puzzle_log").fetchone()
-    return {"total": r["n"] or 0, "new": r["new"] or 0, "learned": r["learned"] or 0,
-            "attempts": log["n"] or 0, "clean": log["clean"] or 0}
-
-
-# ---------------------------------------------------------------------------
-# saved variations (analysis board)
-# ---------------------------------------------------------------------------
 
 def save_variation(name: str, fen: str, moves: list[str], game_id: Optional[str] = None, ply: Optional[int] = None) -> int:
     b = chess.Board(fen)

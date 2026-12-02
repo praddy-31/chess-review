@@ -1,21 +1,16 @@
-// Chess Review - the UI. Talks to the local engine process (engine/server.py)
-// over 127.0.0.1 with the per-launch token the native shell put in the URL.
 "use strict";
 
-// ------------------------------------------------------------------ basics
 const TOKEN = (location.hash.match(/^#([A-Za-z0-9_\-]{8,})/) || [])[1] || sessionStorage.getItem("token") || "";
 if (TOKEN) { try { sessionStorage.setItem("token", TOKEN); } catch (e) {} }
 if (/^#[A-Za-z0-9_\-]{8,}$/.test(location.hash)) history.replaceState(null, "", "#/library");
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const SEV = ["Brilliant", "Great", "Best", "Book", "Good", "Inaccuracy", "Mistake", "Blunder"];
 const SEV_VAR = { Brilliant: "--sev-brilliant", Great: "--sev-great", Best: "--sev-best", Book: "--sev-book", Good: "--sev-good",
   Inaccuracy: "--sev-inacc", Mistake: "--sev-mistake", Blunder: "--sev-blunder" };
 const GLYPH = { Brilliant: "!!", Great: "!", Inaccuracy: "?!", Mistake: "?", Blunder: "??" };
 const ERRS = ["Inaccuracy", "Mistake", "Blunder"];
-// V11: a move's "phase" from the threat probes is shown as initiative (game phases are opening/middlegame/endgame)
 const INITIATIVE = { Attack: "Attacking", Defense: "Defending", Neutral: "Neutral" };
 const SEV_HELP = {
   Brilliant: "a sound sacrifice: the engine's move, and it leaves a piece (2+ points) that can be taken, counting the whole exchange. Not when you were already winning, and not a recapture",
@@ -23,9 +18,7 @@ const SEV_HELP = {
   Best: "the engine's move", Book: "known opening theory", Good: "close to the engine's move (under 5 points lost)",
   Inaccuracy: "5-10 points of win chance lost", Mistake: "10-20 points lost", Blunder: "20+ points lost",
 };
-// moves worth a dot in the move list and a marker on the graph
 const marked = q => q.severity && (q.flagged || q.severity === "Brilliant" || q.severity === "Great");
-const markColor = q => q.missed && !ERRS.includes(q.severity) ? cssv("--sev-missed") : sevColor(q.severity);
 const estMin = plies => Math.max(1, Math.round(plies * 0.45 * Math.pow(1.35, (S.settings?.depth || 16) - 16) / 60));
 const cssv = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const sevColor = s => cssv(SEV_VAR[s] || "--muted");
@@ -81,13 +74,10 @@ document.addEventListener("keydown", e => { if ((e.metaKey || e.ctrlKey) && e.ke
 function applyLook() {
   const root = document.documentElement, v = S.settings?.follow_palette && PAL.s?.valid ? PAL.s.vars : null;
   root.dataset.board = S.settings?.board || "green";
-  // V11: following Palette, its colours go over the closest built-in theme (light or dark rules)
   root.dataset.theme = v ? (PAL.s.mode === "light" ? "latte" : "mocha") : (S.settings?.theme || "mocha");
   PAL_VARS.forEach(k => v ? root.style.setProperty(k, v[k]) : root.style.removeProperty(k));
 }
 
-// ------------------------------------------------------------------ V11: follow Palette (engine/palette.py)
-// While "Follow Palette" is on, ask every 2 s whether its colours file changed (a local file, no network).
 const PAL = { s: null, timer: null };
 const PAL_VARS = ["--page", "--surface", "--surface-2", "--ink", "--ink-2", "--muted", "--grid", "--axis", "--border",
   "--good", "--critical", "--warning", "--accent", "--accent-soft", "--on-accent"];
@@ -100,45 +90,110 @@ async function paletteSync() {
     if (!was || was.modified !== s.modified || was.valid !== s.valid) {
       applyLook();
       if (was && s.valid && was.theme !== s.theme) toast("Palette: " + s.theme);
-      if (S.view === "settings" && typeof paletteSettings === "function") paletteSettings();
+      if (S.view === "settings") paletteSettings();
     }
   } catch (e) {}
   if (S.settings?.follow_palette) PAL.timer = setTimeout(paletteSync, 2000);
 }
 
-const fmtTC = tc => {
-  const m = /^(\d+)(?:\+(\d+))?$/.exec(tc || "");
-  if (!m) return tc || "—";
-  const base = +m[1], inc = +(m[2] || 0);
-  const b = base >= 60 ? (base % 60 ? (base / 60).toFixed(1) : base / 60) : base + "s";
-  return `${b}+${inc}`;
-};
-// how many games you have against each opponent (lower-case name)
 function oppCounts() {
-  const c = {};   // games against Maia don't count: they're left out of opponent pages, so no link to an empty page
+  const c = {};
   for (const g of S.games || []) if (g.opponent && g.source !== "maia") c[g.opponent.toLowerCase()] = (c[g.opponent.toLowerCase()] || 0) + 1;
   return c;
 }
-const fmtClock = s => s == null ? "" : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-const cap = s => s ? s[0].toUpperCase() + s.slice(1) : s;
 
-// ------------------------------------------------------------------ router
+const chipHtml = (on, attrs, label, cls = "") => `<button type="button" class="chip ${cls} ${on ? "on" : ""}" aria-pressed="${!!on}" ${attrs}>${label}</button>`;
+const pickHtml = (on, attrs, label) => chipHtml(on, attrs, label, "pick");
+function markOn(list, on) {
+  list.forEach(x => {
+    x.classList.toggle("on", x === on);
+    if (x.getAttribute("role") === "tab") { x.setAttribute("aria-selected", x === on); x.tabIndex = x === on ? 0 : -1; }
+    else x.setAttribute("aria-pressed", x === on);
+  });
+}
+const tabAttrs = on => `role="tab" aria-selected="${on}" tabindex="${on ? 0 : -1}" class="${on ? "on" : ""}"`;
+let KEYED = null;
+document.addEventListener("keydown", e => {
+  const t = e.target;
+  if (t !== KEYED || e.metaKey || e.ctrlKey || e.altKey || !t.matches("button, a[href], summary, [role=button], [role=tab]")) return;
+  const press = el => el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  if (e.key === "Enter" || e.key === " ") {
+    if (e.key === " " && t.matches("a[href]:not([role])")) return;
+    e.stopPropagation();
+    if (t.matches("button, summary") || (e.key === "Enter" && t.matches("a[href]"))) return;
+    e.preventDefault(); press(t);
+  } else if (t.getAttribute("role") === "tab") {
+    const tabs = $$("[role=tab]", t.closest("[role=tablist]")), i = tabs.indexOf(t), n = tabs.length;
+    const to = { ArrowLeft: (i + n - 1) % n, ArrowRight: (i + 1) % n, Home: 0, End: n - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault(); e.stopPropagation();
+    tabs[to].focus(); press(tabs[to]);
+  }
+}, true);
+let HELD = null;
+const marks = el => el.id ? "#" + CSS.escape(el.id) : [...el.attributes]
+  .filter(a => (a.name.startsWith("data-") && a.name !== "data-armed") || a.name === "href")
+  .map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+function holdFocus(el) {
+  HELD = null;
+  if (el.matches("input:not([type=checkbox]), textarea, select") || !el.matches(":focus-visible") || !marks(el)) return;
+  const row = el.parentElement?.closest("[data-id], [data-i]");
+  const find = (row ? `${row.localName}${marks(row)} ` : "") + el.localName + marks(el);
+  HELD = { el, find, at: $$(find).indexOf(el) };
+}
+document.addEventListener("focusin", e => { KEYED = e.target.matches(":focus-visible") ? e.target : null; holdFocus(e.target); });
+document.addEventListener("pointerdown", () => (HELD = KEYED = null), true);
+document.addEventListener("keydown", e => { if (e.key === "Tab") HELD = null; }, true);
+new MutationObserver(() => {
+  if (!HELD || HELD.el.isConnected || document.activeElement !== document.body) return;
+  const all = $$(HELD.find);
+  (all[HELD.at] || all[0])?.focus({ preventScroll: true });
+}).observe(document.body, { childList: true, subtree: true });
+
 const VIEWS = {};
+async function run(btn, fn) {
+  if (!btn || btn.disabled) return;
+  const held = btn === KEYED && btn === document.activeElement;
+  btn.disabled = true;
+  const done = busy(btn);
+  try { return await fn(); }
+  catch (e) { toast(e.message, true); }
+  finally {
+    done(); btn.disabled = false;
+    if (held && document.activeElement === document.body && btn.isConnected) btn.focus({ preventScroll: true });
+  }
+}
+function busy(btn) {
+  const t = setTimeout(() => btn.setAttribute("aria-busy", "true"), 250);
+  return () => { clearTimeout(t); btn.removeAttribute("aria-busy"); };
+}
+const onPress = (el, fn) => { if (el) el.onclick = () => run(el, fn); };
+
+let LEAVE = null;
+const onLeave = fn => { LEAVE = fn; };
+
+let VISIT = 0;
+const visit = view => S.view === view ? ++VISIT : -1;
+const stale = n => n !== VISIT;
 async function route() {
   const h = location.hash || "#/library";
   const [, name, arg] = h.match(/^#\/(\w+)(?:\/(.+))?/) || [, "library"];
-  S.view = name;
-  if (typeof liveStop === "function") liveStop();
-  if (name !== "play" && typeof plLeave === "function") plLeave();   // a timed game against Maia pauses while you're away
-  if (name !== "review") R.whatif = null;
+  S.view = VIEWS[name] ? name : "library";
+  const leave = LEAVE; LEAVE = null;
+  if (leave) leave(S.view);
   $$("#nav a.item").forEach(a => a.classList.toggle("on", a.dataset.nav === name));
   const v = VIEWS[name] || VIEWS.library;
   document.onkeydown = null;
-  try { await v(arg ? decodeURIComponent(arg) : null); showTip(name === "puzzles" && arg === "convert" ? "convert" : name === "review" && !arg ? "" : name); }
-  catch (e) { $("#main").innerHTML = `<div class="page"><div class="card status-no">${esc(e.message)}</div></div>`; }
+  let n = visit(S.view);
+  try {
+    const p = v(arg ? decodeURIComponent(arg) : null);
+    n = VISIT;
+    await p;
+    if (!stale(n)) showTip(name === "puzzles" && arg === "convert" ? "convert" : name === "review" && !arg ? "" : name);
+  }
+  catch (e) { if (!stale(n)) $("#main").innerHTML = `<div class="page"><div class="card status-no">${esc(e.message)}</div></div>`; }
 }
 
-// ------------------------------------------------------------------ V11: a short note the first time you open each screen
 const TIPS = {
   library: ["Your games", "<b>Sync</b> fetches new games from your accounts, only when you press it; <b>+ Add games</b> takes a PGN or game links. Nothing is analysed until you tick games and press <b>Analyse</b>. Click a game to open its review."],
   review: ["How to read a review", () => {
@@ -166,14 +221,14 @@ function showTip(id) {
     r.hidden = r.dataset.on === s && !r.hidden; r.dataset.on = s;
     r.innerHTML = `<b>${esc(s)}</b>: ${esc(SEV_HELP[s])}.`;
   });
-  $("#main [data-tip-off]").onclick = async e => {
-    e.currentTarget.closest(".tip").remove();
+  const off = $("#main [data-tip-off]");
+  onPress(off, async () => {
+    off.closest(".tip").remove();
     S.settings = await api("POST", "/api/settings", { tips_seen: [...(S.settings.tips_seen || []), id] });
-  };
+  });
 }
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => { if (HELD?.el.getAttribute("role") !== "tab") HELD = null; route(); });
 
-// ------------------------------------------------------------------ job queue polling
 let pollTimer = null;
 async function pollJobs() {
   clearTimeout(pollTimer);
@@ -199,7 +254,7 @@ function renderQueue(active) {
   const q = $("#queue");
   if (!active.length) { q.hidden = true; return; }
   const run = active.find(j => j.state === "running");
-  const pct = run && run.total ? Math.round(100 * run.done / run.total) : 0;
+  const pct = run ? jobPct(run) : 0;
   const g = run && S.games.find(x => x.id === run.id);
   q.hidden = false;
   q.innerHTML = `Analysing ${run ? (g ? "vs " + esc(g.opponent || g.black) : "game") + ` · ${pct}%` : "…"}${active.length > 1 ? ` <span class="muted">+${active.length - 1} queued</span>` : ""}
@@ -207,32 +262,49 @@ function renderQueue(active) {
 }
 
 async function analyse(id, color) {
-  try {
-    await api("POST", `/api/games/${encodeURIComponent(id)}/analyse`, color ? { color } : {});
-    pollJobs();
-  } catch (e) { toast(e.message, true); }
+  await api("POST", `/api/games/${encodeURIComponent(id)}/analyse`, color ? { color } : {});
+  pollJobs();
 }
 
-// ------------------------------------------------------------------ import modal
-function openImport() {
+function dialog(label, html, { cls = "", bgCls = "", style = "" } = {}) {
+  const from = document.activeElement;
   const bg = document.createElement("div");
-  bg.className = "modal-bg";
-  bg.innerHTML = `<div class="modal">
-    <h2>Add games</h2>
+  bg.className = `modal-bg ${bgCls}`;
+  bg.innerHTML = `<div class="modal ${cls}" role="dialog" aria-modal="true" aria-label="${esc(label)}" tabindex="-1" style="${style}">${html}</div>`;
+  const close = () => {
+    bg.remove(); document.removeEventListener("keydown", onKey, true);
+    const back = from?.isConnected ? from : from?.id ? document.getElementById(from.id) : null;
+    if (back) back.focus();
+  };
+  const onKey = e => {
+    if ($$(".modal-bg").pop() !== bg) return;
+    if (e.key === "Escape") close();
+    else if (e.key === "Tab") {
+      const stops = $$("a[href], button, input, select, textarea, [tabindex]", bg).filter(x => !x.disabled && x.tabIndex >= 0 && x.getClientRects().length);
+      const i = stops.indexOf(document.activeElement), n = stops.length;
+      if (n) stops[e.shiftKey ? (i < 0 ? n - 1 : (i + n - 1) % n) : (i + 1) % n].focus();
+    } else return;
+    e.preventDefault(); e.stopPropagation();
+  };
+  document.addEventListener("keydown", onKey, true);
+  bg.addEventListener("mousedown", e => { if (e.target === bg) { e.preventDefault(); close(); } });
+  document.body.appendChild(bg);
+  $(".modal", bg).focus();
+  return { bg, close };
+}
+
+function openImport() {
+  const { bg, close } = dialog("Add games", `<h2>Add games</h2>
     <div class="muted small">Paste a PGN (one or many games), a move list, or chess.com / Lichess game links - one per line.
       ${S.settings.chesscom_user ? "" : "chess.com links need your chess.com username in Settings."}</div>
     <textarea id="imp-text" placeholder="https://www.chess.com/game/live/…&#10;https://lichess.org/…&#10;&#10;or [Event &quot;…&quot;] 1. e4 e5 …"></textarea>
-    <div class="row"><span class="muted small" id="imp-msg"></span><span style="flex:1"></span>
-      <button class="ghost" id="imp-cancel">Cancel</button><button class="primary" id="imp-go">Add to Library</button></div>
-  </div>`;
-  document.body.appendChild(bg);
-  const close = () => bg.remove();
+    <div class="row"><span class="muted small" id="imp-msg"></span><span class="fill"></span>
+      <button class="ghost" id="imp-cancel">Cancel</button><button class="primary" id="imp-go">Add to Library</button></div>`);
   $("#imp-cancel", bg).onclick = close;
-  bg.addEventListener("mousedown", e => { if (e.target === bg) close(); });
-  bg.addEventListener("keydown", e => { if (e.key === "Escape") close(); });
   $("#imp-text", bg).focus();
   $("#imp-go", bg).onclick = async () => {
     const btn = $("#imp-go", bg); btn.disabled = true; $("#imp-msg", bg).textContent = "Adding…";
+    const done = busy(btn);
     try {
       const r = await api("POST", "/api/import", { text: $("#imp-text", bg).value });
       const parts = [];
@@ -245,6 +317,7 @@ function openImport() {
       if (r.added.length === 1 && !r.existing.length) location.hash = `#/review/${encodeURIComponent(r.added[0])}`;
       else route();
     } catch (e) { $("#imp-msg", bg).textContent = e.message; btn.disabled = false; }
+    finally { done(); }
   };
 }
 

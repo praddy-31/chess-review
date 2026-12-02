@@ -1,13 +1,3 @@
-"""
-Live engine lines for the analysis board (V4).
-
-One Stockfish, separate from the review queue and from the grader, thinks
-about one position at a time with MultiPV 3. The UI starts it for a FEN and
-polls; a new FEN replaces the old one. It stops by itself when nobody has
-polled for IDLE_STOP seconds, or after MAX_SECONDS on one position, so a
-forgotten window doesn't keep a core busy.
-"""
-
 from __future__ import annotations
 
 import threading
@@ -44,7 +34,6 @@ class Live:
         self.state: dict = {"running": False}
         self.last_poll = 0.0
 
-    # -- engine ---------------------------------------------------------------
     def _engine(self) -> chess.engine.SimpleEngine:
         if self.engine is None:
             path = self._path_fn()
@@ -67,10 +56,9 @@ class Live:
                     pass
                 self.engine = None
 
-    # -- control --------------------------------------------------------------
     def start(self, fen: str, multipv: int = 3, depth: int = MAX_DEPTH, threads: Optional[int] = None,
               seconds: float = MAX_SECONDS) -> dict:
-        board = chess.Board(fen)      # ValueError on a bad FEN
+        board = chess.Board(fen)
         self.stop()
         with self.lock:
             self.gen += 1
@@ -119,7 +107,6 @@ class Live:
         st.pop("gen", None)
         return st
 
-    # -- worker ---------------------------------------------------------------
     def _run(self, gen: int, board: chess.Board, analysis) -> None:
         lines: dict[int, dict] = {}
         try:
@@ -154,7 +141,7 @@ class Live:
                                   "depth": min(l["depth"] for l in lines.values()) if lines else 0,
                                   "nodes": info.get("nodes"), "nps": info.get("nps"),
                                   "lines": [lines[i] for i in sorted(lines)]}
-        except Exception as e:  # engine died: report it and drop the process
+        except Exception as e:
             with self.lock:
                 if gen == self.gen:
                     self.state = dict(self.state, running=False, error=str(e) or e.__class__.__name__)
